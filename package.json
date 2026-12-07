@@ -1,0 +1,81 @@
+{
+  "name": "meeting-copilot",
+  "productName": "Meeting Copilot",
+  "version": "1.0.0",
+  "description": "Real-time meeting assistant that answers questions from your resume and documents, with a popup hidden from screen share.",
+  "main": "src/main/main.js",
+  "author": "Tanmay Gorkar",
+  "license": "UNLICENSED",
+  "scripts": {
+    "start": "electron .",
+    "test": "node test/run-tests.js",
+    "dist": "electron-builder --win --publish never",
+    "dist:mac": "electron-builder --mac --publish never",
+    "e2e": "xvfb-run -a electron --no-sandbox test/e2e/main-e2e.js"
+  },
+  "dependencies": {
+    "mammoth": "^1.8.0",
+    "minisearch": "^7.1.0",
+    "node-html-parser": "^6.1.13",
+    "pdf-parse": "1.1.1"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.tanmay.meetingcopilot",
+    "productName": "Meeting Copilot",
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Meeting-Copilot-Setup.${ext}"
+    },
+    "portable": {
+      "artifactName": "Meeting-Copilot-Portable.${ext}"
+    },
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.png",
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64",
+            "x64"
+          ]
+        }
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "Meeting Copilot listens to your meeting to answer questions.",
+        "NSAudioCaptureUsageDescription": "Meeting Copilot listens to meeting audio to answer questions."
+      }
+    },
+    "dmg": {
+      "artifactName": "Meeting-Copilot-Mac-${arch}.${ext}"
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/tanmaygorkar/meeting-copilot.git"
+  },
+  "homepage": "https://tanmaygorkar.github.io/meeting-copilot/"
+}
