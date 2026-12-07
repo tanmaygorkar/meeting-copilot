@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Meeting Copilot: live answers while you are in a meeting</title>
+  <meta name="description" content="A desktop assistant for Windows and Mac. Add your resume and documents, and get live answers to questions asked in your meetings." />
+  <link rel="icon" href="icon.png" />
+  <style>
+    :root {
+      --ink: #0f172a; --ink-2: #475569; --muted: #94a3b8; --line: #e2e8f0; --bg: #f7f8fc;
+      --brand: #4f46e5; --brand-2: #4338ca; --soft: #eef2ff; --dark: #14161c;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font: 16px/1.6 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+    a { color: var(--brand); }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 0 24px; }
+    header { background: #fff; border-bottom: 1px solid var(--line); }
+    header .wrap { display: flex; align-items: center; gap: 12px; height: 64px; }
+    header img { width: 34px; height: 34px; }
+    header b { font-size: 17px; }
+    nav { margin-left: auto; display: flex; gap: 22px; font-size: 15px; }
+    nav a { color: var(--ink-2); text-decoration: none; }
+    nav a:hover { color: var(--ink); }
+
+    .hero { padding: 64px 0 40px; display: grid; grid-template-columns: 1.05fr 1fr; gap: 48px; align-items: center; }
+    h1 { font-size: 46px; line-height: 1.12; margin: 0 0 16px; letter-spacing: -0.02em; }
+    .lead { font-size: 19px; color: var(--ink-2); margin: 0 0 28px; }
+    .btn { display: inline-flex; align-items: center; gap: 10px; padding: 13px 22px; border-radius: 10px; background: var(--brand); color: #fff; text-decoration: none; font-weight: 600; font-size: 16px; }
+    .btn:hover { background: var(--brand-2); }
+    .btn.secondary { background: #fff; color: var(--ink); border: 1px solid var(--line); }
+    .btn.secondary:hover { background: var(--bg); }
+    .cta { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+    .small { font-size: 14px; color: var(--ink-2); margin-top: 14px; }
+    .shot { width: 100%; border-radius: 14px; box-shadow: 0 30px 60px -20px rgba(15, 23, 42, .45), 0 0 0 1px rgba(15, 23, 42, .08); display: block; }
+
+    section { padding: 56px 0; }
+    h2 { font-size: 30px; margin: 0 0 8px; letter-spacing: -0.01em; }
+    .sub { color: var(--ink-2); margin: 0 0 28px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+    .card { background: #fff; border-radius: 14px; padding: 20px 22px; box-shadow: 0 0 0 1px var(--line); }
+    .card h3 { margin: 0 0 6px; font-size: 17px; }
+    .card p { margin: 0; color: var(--ink-2); font-size: 15px; }
+    .icon { width: 38px; height: 38px; border-radius: 10px; background: var(--soft); color: var(--brand); display: grid; place-items: center; margin-bottom: 12px; }
+    .icon svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+
+    .downloads { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    .dl { display: flex; align-items: center; gap: 16px; background: #fff; border-radius: 14px; padding: 18px 20px; box-shadow: 0 0 0 1px var(--line); text-decoration: none; color: inherit; transition: box-shadow .15s, transform .15s; }
+    .dl:hover { box-shadow: 0 0 0 2px var(--brand); transform: translateY(-1px); }
+    .dl.recommended { box-shadow: 0 0 0 2px var(--brand); }
+    .dl .os { width: 46px; height: 46px; border-radius: 12px; display: grid; place-items: center; background: var(--soft); flex-shrink: 0; }
+    .dl .os svg { width: 24px; height: 24px; fill: var(--brand); }
+    .dl b { display: block; font-size: 16px; }
+    .dl span { color: var(--ink-2); font-size: 14px; }
+    .dl .arrow { margin-left: auto; color: var(--brand); font-weight: 700; }
+    .tag { display: inline-block; font-size: 11px; font-weight: 700; color: var(--brand); background: var(--soft); padding: 1px 8px; border-radius: 99px; margin-left: 6px; vertical-align: 2px; }
+    .version { margin-top: 14px; color: var(--muted); font-size: 14px; }
+
+    .steps { display: grid; grid-template-columns: repeat(2, 1fr); gap: 18px; }
+    .steps ol { margin: 8px 0 0; padding-left: 20px; color: var(--ink-2); }
+    .steps li { margin: 6px 0; }
+    code, kbd { font: 13px ui-monospace, Consolas, monospace; background: var(--bg); border: 1px solid var(--line); padding: 1px 6px; border-radius: 5px; }
+    table { width: 100%; border-collapse: collapse; background: #fff; border-radius: 14px; overflow: hidden; box-shadow: 0 0 0 1px var(--line); }
+    td, th { text-align: left; padding: 11px 16px; border-bottom: 1px solid var(--line); font-size: 15px; }
+    th { background: #fafbff; color: var(--ink-2); font-size: 13px; text-transform: uppercase; letter-spacing: .04em; }
+    tr:last-child td { border-bottom: 0; }
+
+    footer { border-top: 1px solid var(--line); background: #fff; padding: 26px 0; color: var(--ink-2); font-size: 14px; }
+    footer .wrap { display: flex; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+
+    @media (max-width: 860px) {
+      .hero, .grid, .downloads, .steps { grid-template-columns: 1fr; }
+      h1 { font-size: 36px; }
+      nav { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="wrap">
+      <img src="icon.png" alt="" />
+      <b>Meeting Copilot</b>
+      <nav>
+        <a href="#features">Features</a>
+        <a href="#download">Download</a>
+        <a href="#setup">Setup</a>
+        <a id="sourceLink" href="#">Source code</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="wrap hero">
+      <div>
+        <h1>Live answers while you are in a meeting</h1>
+        <p class="lead">Add your resume and your documents. Meeting Copilot listens to the call and shows a short answer you can say in your own words, pitched at your level.</p>
+        <div class="cta">
+          <a id="heroBtn" class="btn" href="#download">Download</a>
+          <a class="btn secondary" href="#download">All downloads</a>
+        </div>
+        <p class="small">Free for Windows 10, Windows 11 and macOS 13 or newer. You use your own AI keys.</p>
+      </div>
+      <img class="shot" src="popup.png" alt="The Meeting Copilot popup showing a live answer" />
+    </div>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>What it does</h2>
+        <p class="sub">Everything runs on your computer. Your files stay on your machine.</p>
+        <div class="grid">
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/></svg></div>
+            <h3>Add resume</h3>
+            <p>Questions about your experience are answered only from your resume, at your level: junior, mid-level, senior or lead. Nothing is invented.</p>
+          </div>
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg></div>
+            <h3>Add document</h3>
+            <p>Specs, agendas, notes, proposals. Word, PDF, Markdown, text and HTML. Answers name the section they came from.</p>
+          </div>
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg></div>
+            <h3>Real time listening</h3>
+            <p>Hears Teams, Zoom or Meet through your speakers and answers questions as they are asked. Small talk is ignored.</p>
+          </div>
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></div>
+            <h3>Screenshot button</h3>
+            <p>Capture your screen and get an answer about what is on it: a question in a document, a diagram, a table or code.</p>
+          </div>
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M4 7V4h16v3M9 20h6M12 4v16"/></svg></div>
+            <h3>Type a question</h3>
+            <p>Ask anything yourself, edit what was heard before sending, and flip back through earlier answers.</p>
+          </div>
+          <div class="card">
+            <div class="icon"><svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></div>
+            <h3>Private popup</h3>
+            <p>The popup is kept out of screen sharing and recordings on Windows, can collapse into a small button, and saves meeting notes when you finish.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" style="background:#fff;border-top:1px solid var(--line);border-bottom:1px solid var(--line)">
+      <div class="wrap">
+        <h2>Download</h2>
+        <p class="sub">Pick the file for your computer.</p>
+        <div class="downloads">
+          <a class="dl" id="dl-win" data-file="Meeting-Copilot-Setup.exe">
+            <div class="os"><svg viewBox="0 0 24 24"><path d="M3 5.5l7.5-1v7H3zM11.5 4.3L21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg></div>
+            <div><b>Windows <span class="tag" hidden>For you</span></b><span>Installer for Windows 10 and 11</span></div>
+            <div class="arrow">Download</div>
+          </a>
+          <a class="dl" id="dl-win-portable" data-file="Meeting-Copilot-Portable.exe">
+            <div class="os"><svg viewBox="0 0 24 24"><path d="M3 5.5l7.5-1v7H3zM11.5 4.3L21 3v8.5h-9.5zM3 12.5h7.5v7L3 18.5zM11.5 12.5H21V21l-9.5-1.3z"/></svg></div>
+            <div><b>Windows portable</b><span>Runs without installing, good for office laptops</span></div>
+            <div class="arrow">Download</div>
+          </a>
+          <a class="dl" id="dl-mac-arm" data-file="Meeting-Copilot-Mac-arm64.dmg">
+            <div class="os"><svg viewBox="0 0 24 24"><path d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-1.9-.9-3.2-.8-1.6 0-3.1 1-4 2.4-1.7 3-.4 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.4 1.2 0 1.7-.8 3.1-.8 1.5 0 1.9.8 3.2.8 1.3 0 2.1-1.2 2.9-2.4.9-1.3 1.3-2.6 1.3-2.7 0 0-2.4-.9-2.4-4zM14 5.4c.7-.8 1.1-1.9 1-3-1 0-2.1.6-2.8 1.4-.6.7-1.2 1.8-1 2.9 1.1.1 2.1-.5 2.8-1.3z"/></svg></div>
+            <div><b>Mac with Apple Silicon <span class="tag" hidden>For you</span></b><span>M1, M2, M3, M4 and newer</span></div>
+            <div class="arrow">Download</div>
+          </a>
+          <a class="dl" id="dl-mac-intel" data-file="Meeting-Copilot-Mac-x64.dmg">
+            <div class="os"><svg viewBox="0 0 24 24"><path d="M16.4 12.6c0-2.4 2-3.6 2.1-3.7-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-1.9-.9-3.2-.8-1.6 0-3.1 1-4 2.4-1.7 3-.4 7.4 1.2 9.8.8 1.2 1.8 2.5 3 2.4 1.2 0 1.7-.8 3.1-.8 1.5 0 1.9.8 3.2.8 1.3 0 2.1-1.2 2.9-2.4.9-1.3 1.3-2.6 1.3-2.7 0 0-2.4-.9-2.4-4zM14 5.4c.7-.8 1.1-1.9 1-3-1 0-2.1.6-2.8 1.4-.6.7-1.2 1.8-1 2.9 1.1.1 2.1-.5 2.8-1.3z"/></svg></div>
+            <div><b>Mac with Intel</b><span>Older Macs with an Intel processor</span></div>
+            <div class="arrow">Download</div>
+          </a>
+        </div>
+        <p class="version" id="version">Not sure which Mac you have? Open the Apple menu, choose About This Mac, and look at Chip (Apple) or Processor (Intel).</p>
+      </div>
+    </section>
+
+    <section id="setup">
+      <div class="wrap">
+        <h2>First time setup</h2>
+        <p class="sub">The app is free and not code-signed yet, so your computer asks once before opening it.</p>
+        <div class="steps">
+          <div class="card">
+            <h3>Windows</h3>
+            <ol>
+              <li>Run <code>Meeting-Copilot-Setup.exe</code>.</li>
+              <li>If you see "Windows protected your PC", click <b>More info</b>, then <b>Run anyway</b>.</li>
+              <li>Finish the installer and open Meeting Copilot from the Start menu.</li>
+            </ol>
+          </div>
+          <div class="card">
+            <h3>Mac</h3>
+            <ol>
+              <li>Open the .dmg and drag Meeting Copilot into Applications.</li>
+              <li>Open it once. When macOS says it cannot check the app, open <b>System Settings &gt; Privacy &amp; Security</b> and click <b>Open Anyway</b>.</li>
+              <li>Allow <b>Microphone</b> and <b>Screen Recording</b> when asked (needed for listening and the screenshot button).</li>
+            </ol>
+          </div>
+          <div class="card">
+            <h3>Add your AI keys</h3>
+            <ol>
+              <li><b>Speech to text:</b> a free Groq key from console.groq.com (or OpenAI, Deepgram, Azure).</li>
+              <li><b>Answers:</b> an Anthropic Claude key from console.anthropic.com (or OpenAI, Gemini, Groq, Azure).</li>
+              <li>Paste both in <b>Settings</b> and press <b>Test connection</b>.</li>
+            </ol>
+          </div>
+          <div class="card">
+            <h3>Before each meeting</h3>
+            <ol>
+              <li>Add your resume and pick your level.</li>
+              <li>Add the documents the meeting may cover.</li>
+              <li>Press <b>Start meeting</b>. The popup appears and starts listening.</li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section style="padding-top:0">
+      <div class="wrap">
+        <h2>Shortcuts</h2>
+        <p class="sub">On a Mac use Cmd+Option instead of Ctrl+Alt.</p>
+        <table>
+          <tr><th>Shortcut</th><th>What it does</th></tr>
+          <tr><td><kbd>Ctrl+Alt+A</kbd></td><td>Answer what was just heard</td></tr>
+          <tr><td><kbd>Ctrl+Alt+S</kbd></td><td>Screenshot and answer</td></tr>
+          <tr><td><kbd>Ctrl+Alt+K</kbd></td><td>Type a question</td></tr>
+          <tr><td><kbd>Ctrl+Alt+L</kbd></td><td>Pause or resume listening</td></tr>
+          <tr><td><kbd>Ctrl+Alt+G</kbd></td><td>Collapse or expand the popup</td></tr>
+          <tr><td><kbd>Ctrl+Alt+H</kbd></td><td>Hide or show the popup</td></tr>
+          <tr><td><kbd>Ctrl+Alt+O</kbd></td><td>Change transparency</td></tr>
+        </table>
+        <p class="small">Meeting audio is sent to the speech to text service you choose, and questions go to the AI service you choose. Make sure that is fine with your company and the people in the meeting.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">
+      <span>Meeting Copilot</span>
+      <span><a id="releasesLink" href="#">All releases</a> · <a id="footerSource" href="#">Source code</a></span>
+    </div>
+  </footer>
+
+  <script>
+    // GitHub owner and repository that host the installers.
+    const REPO = 'tanmaygorkar/meeting-copilot';
+    const base = `https://github.com/${REPO}`;
+    document.querySelectorAll('.dl').forEach((a) => { a.href = `${base}/releases/latest/download/${a.dataset.file}`; });
+    document.getElementById('sourceLink').href = base;
+    document.getElementById('footerSource').href = base;
+    document.getElementById('releasesLink').href = `${base}/releases`;
+
+    // Highlight the right download for this visitor.
+    const ua = navigator.userAgent;
+    const isMac = /Macintosh|Mac OS X/.test(ua) && !/iPhone|iPad/.test(ua);
+    const isWin = /Windows/.test(ua);
+    const pick = isWin ? 'dl-win' : isMac ? 'dl-mac-arm' : null;
+    if (pick) {
+      const card = document.getElementById(pick);
+      card.classList.add('recommended');
+      card.querySelector('.tag').hidden = false;
+      const hero = document.getElementById('heroBtn');
+      hero.href = card.href;
+      hero.textContent = isWin ? 'Download for Windows' : 'Download for Mac';
+    }
+
+    // Show the latest version number.
+    fetch(`https://api.github.com/repos/${REPO}/releases/latest`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((rel) => {
+        if (!rel || !rel.tag_name) return;
+        const v = document.getElementById('version');
+        const date = new Date(rel.published_at).toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+        v.textContent = `Latest version ${rel.tag_name.replace(/^v/, '')}, released ${date}. ` + v.textContent;
+      })
+      .catch(() => {});
+  </script>
+</body>
+</html>
