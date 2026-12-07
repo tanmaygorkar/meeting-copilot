@@ -6,6 +6,19 @@ A desktop meeting assistant. Add your resume and any documents, start a meeting,
 Teams / Zoom / Meet audio ──> speech to text ──> "is this a question?" ──> resume + documents ──> answer in the popup
 ```
 
+## Download
+
+Get it from the **[download page](https://tanmaygorkar.github.io/meeting-copilot/)**, or directly from the [latest release](https://github.com/tanmaygorkar/meeting-copilot/releases/latest):
+
+| Computer | File |
+|---|---|
+| Windows 10 or 11 | [Meeting-Copilot-Setup.exe](https://github.com/tanmaygorkar/meeting-copilot/releases/latest/download/Meeting-Copilot-Setup.exe) |
+| Windows, no install | [Meeting-Copilot-Portable.exe](https://github.com/tanmaygorkar/meeting-copilot/releases/latest/download/Meeting-Copilot-Portable.exe) |
+| Mac with Apple Silicon (M1 and newer) | [Meeting-Copilot-Mac-arm64.dmg](https://github.com/tanmaygorkar/meeting-copilot/releases/latest/download/Meeting-Copilot-Mac-arm64.dmg) |
+| Mac with Intel | [Meeting-Copilot-Mac-x64.dmg](https://github.com/tanmaygorkar/meeting-copilot/releases/latest/download/Meeting-Copilot-Mac-x64.dmg) |
+
+The apps are not code-signed yet. On Windows click **More info**, then **Run anyway**. On Mac open **System Settings > Privacy & Security** and click **Open Anyway**.
+
 ## What it does
 
 * **Add resume.** Questions about your experience are answered only from your resume, and every answer is pitched at your level (junior, mid-level, senior or lead, or worked out from the resume automatically). If the resume does not cover something, the answer says so instead of inventing it.
@@ -60,15 +73,16 @@ npm install
 npm start
 ```
 
-## Build a Windows installer
+## Build the installers
 
-On a Windows machine:
+Every push to `main` builds the Windows and Mac installers on GitHub Actions and attaches them to the release for the version in `package.json` (see `.github/workflows/release.yml`). To publish a new version, raise `version` in `package.json` and push.
+
+To build on your own machine instead:
 
 ```bash
-npm run dist
+npm run dist       # on Windows: dist/Meeting-Copilot-Setup.exe and dist/Meeting-Copilot-Portable.exe
+npm run dist:mac   # on a Mac: dist/Meeting-Copilot-Mac-arm64.dmg and dist/Meeting-Copilot-Mac-x64.dmg
 ```
-
-You get `dist/Meeting Copilot Setup 1.0.0.exe` (installer) and `dist/Meeting Copilot 1.0.0.exe` (portable, no install).
 
 ## First time setup
 
