@@ -20,7 +20,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        # Two Mac pools: whichever has a free machine first builds and publishes both Mac files.
+        os: [windows-latest, macos-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -41,7 +42,7 @@ jobs:
         run: npx electron-builder --mac --publish never
       - uses: actions/upload-artifact@v4
         with:
-          name: installers-${{ runner.os }}
+          name: installers-${{ matrix.os }}
           path: |
             dist/Meeting-Copilot-*.exe
             dist/Meeting-Copilot-*.dmg
