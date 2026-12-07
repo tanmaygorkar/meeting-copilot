@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' mediastream: blob:" />
+  <title>Meeting Copilot</title>
+  <link rel="stylesheet" href="setup.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">MC</div>
+      <div>
+        <div class="brand-name">Meeting Copilot</div>
+        <div class="brand-sub">Live answers while you are in a meeting</div>
+      </div>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="meeting">Meeting</button>
+      <button class="tab-btn" data-tab="settings">Settings</button>
+      <button class="tab-btn" data-tab="help">How to use</button>
+    </nav>
+    <div class="start-area">
+      <button id="startBtn" class="btn primary large">Start meeting</button>
+    </div>
+  </header>
+
+  <div id="banner" class="banner hidden" role="status"></div>
+
+  <main>
+    <!-- Meeting -->
+    <section id="tab-meeting" class="tab active">
+      <div class="meeting">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <span class="step">1</span>
+              <div>
+                <h3>Add resume</h3>
+                <p class="hint">Used for questions about your experience, and to pitch every answer at your level.</p>
+              </div>
+            </div>
+
+            <div id="resumeDrop" class="drop">
+              <div class="drop-icon">+</div>
+              <div>
+                <strong>Drop your resume here</strong> or <button id="resumeBrowse" class="link">browse</button>
+                <div class="hint">PDF, Word or text</div>
+              </div>
+            </div>
+
+            <div id="resumeFile" class="file-chip hidden">
+              <div class="file-icon">CV</div>
+              <div class="file-meta">
+                <div id="resumeName" class="file-name"></div>
+                <div id="resumeInfo" class="hint"></div>
+              </div>
+              <button id="resumeSections" class="btn ghost small">Sections</button>
+              <button id="resumeReplace" class="btn ghost small">Replace</button>
+              <button id="resumeRemove" class="btn ghost small danger">Remove</button>
+            </div>
+
+            <label class="field level">
+              <span>Your level</span>
+              <select id="levelSelect">
+                <option value="auto">Automatic, from my resume</option>
+                <option value="junior">Junior (0 to 2 years)</option>
+                <option value="mid">Mid-level (3 to 5 years)</option>
+                <option value="senior">Senior (6 to 10 years)</option>
+                <option value="lead">Lead (10+ years)</option>
+              </select>
+              <small>Junior answers stick to fundamentals and clear examples. Senior answers talk about trade-offs, stakeholders and impact.</small>
+            </label>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <span class="step">2</span>
+              <div>
+                <h3>Add document</h3>
+                <p class="hint">Anything the meeting may ask about: specs, agendas, notes, proposals, prototypes.</p>
+              </div>
+            </div>
+            <div id="docsDrop" class="drop">
+              <div class="drop-icon">+</div>
+              <div>
+                <strong>Drop documents here</strong> or <button id="docsBrowse" class="link">browse</button>
+                <div class="hint">Word, PDF, Markdown, text or HTML. A file with the same name replaces the older version.</div>
+              </div>
+            </div>
+            <ul id="docList" class="doc-list"></ul>
+            <div id="contextNote" class="context-note"></div>
+          </div>
+        </div>
+
+        <div id="uploadStatus" class="upload-status hidden"></div>
+
+        <div id="sectionsPanel" class="card sections hidden">
+          <div class="sections-head"><strong id="sectionsTitle"></strong><button id="closeSections" class="btn ghost small">Close</button></div>
+          <p class="hint">These are the sections that were found. If headings look wrong, use Word heading styles and upload the file again.</p>
+          <ol id="sectionsList"></ol>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <span class="step">3</span>
+            <div>
+              <h3>Try a question</h3>
+              <p class="hint">Ask what someone might ask you. This checks your files and API keys together.</p>
+            </div>
+          </div>
+          <form id="testForm" class="ask-row">
+            <input id="testQuestion" placeholder="e.g. Tell me about a project where you wrote the requirements end to end" />
+            <button type="submit" class="btn primary">Ask</button>
+          </form>
+          <div id="testAnswer" class="answer-box hidden"></div>
+        </div>
+
+        <div class="start-card">
+          <div>
+            <h3>Ready?</h3>
+            <p id="readyText" class="hint"></p>
+          </div>
+          <button id="startBtn2" class="btn primary large">Start meeting</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Settings -->
+    <section id="tab-settings" class="tab">
+      <form id="settingsForm" class="settings">
+        <div class="card">
+          <h3>You</h3>
+          <div class="grid2">
+            <label class="field">
+              <span>Your name</span>
+              <input name="userName" placeholder="Your first name" />
+              <small>Helps recognise when a question is directed at you.</small>
+            </label>
+            <label class="field">
+              <span>Answer length</span>
+              <select name="answerLength">
+                <option value="short">Short (easy to glance at)</option>
+                <option value="detailed">Detailed (more points and examples)</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Speech to text <span class="pill">hears the meeting</span></h3>
+          <div class="grid2">
+            <label class="field"><span>Provider</span><select name="stt.provider" data-presets="stt"></select></label>
+            <label class="field"><span>API key</span><input name="stt.apiKey" type="password" autocomplete="off" /></label>
+            <label class="field"><span data-label="stt.model">Model</span><input name="stt.model" /></label>
+            <label class="field"><span>Language</span><input name="stt.language" placeholder="en (blank for auto detect)" /></label>
+            <label class="field wide"><span>Endpoint URL</span><input name="stt.baseUrl" /></label>
+            <label class="field azure-only" data-for="stt"><span>Azure API version</span><input name="stt.apiVersion" placeholder="2024-10-21" /></label>
+          </div>
+          <div class="test-row">
+            <button type="button" class="btn small" id="testStt">Test connection</button>
+            <span class="test-result" id="testSttResult"></span>
+            <button type="button" class="btn ghost small" data-clear="stt">Remove saved key</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Answers <span class="pill">writes the replies</span></h3>
+          <div class="grid2">
+            <label class="field"><span>Provider</span><select name="llm.provider" data-presets="llm"></select></label>
+            <label class="field"><span>API key</span><input name="llm.apiKey" type="password" autocomplete="off" /></label>
+            <label class="field"><span data-label="llm.model">Model</span><input name="llm.model" /></label>
+            <label class="field azure-only" data-for="llm"><span>Azure API version</span><input name="llm.apiVersion" placeholder="2024-10-21" /></label>
+            <label class="field wide"><span>Endpoint URL</span><input name="llm.baseUrl" /></label>
+          </div>
+          <small class="block">For the screenshot button, pick a model that can read images (Claude models can).</small>
+          <div class="test-row">
+            <button type="button" class="btn small" id="testLlm">Test connection</button>
+            <span class="test-result" id="testLlmResult"></span>
+            <button type="button" class="btn ghost small" data-clear="llm">Remove saved key</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Listening</h3>
+          <label class="check"><input type="checkbox" name="audio.system" /> System audio (everything you hear from Teams, Zoom or Meet)</label>
+          <label class="check"><input type="checkbox" name="audio.mic" /> My microphone (for people in the same room, or a virtual audio device on Mac)</label>
+          <div class="grid2">
+            <label class="field">
+              <span>Microphone</span>
+              <div class="row-gap"><select name="audio.micDeviceId" id="micSelect"><option value="">System default</option></select><button type="button" class="btn ghost small" id="refreshMics">Refresh</button></div>
+            </label>
+            <label class="field">
+              <span>Voice sensitivity <b id="sensValue"></b></span>
+              <input type="range" name="audio.sensitivity" min="1" max="10" step="1" />
+              <small>Raise it if quiet speakers are missed. Lower it if background noise is picked up.</small>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Answering</h3>
+          <label class="check"><input type="radio" name="answerMode" value="auto" /> Automatic: answer when someone asks a question</label>
+          <label class="check"><input type="radio" name="answerMode" value="manual" /> Only when I press send, the shortcut, or type a question</label>
+          <div class="grid2">
+            <label class="field">
+              <span>How much of the documents to send</span>
+              <select name="contextMode">
+                <option value="auto">Automatic (everything when small, best sections when large)</option>
+                <option value="full">Always everything (most accurate, slower and costlier)</option>
+                <option value="search">Only the best matching sections (fastest)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Popup text size</span>
+              <select name="overlay.fontSize" data-number>
+                <option value="13">Small</option>
+                <option value="15">Normal</option>
+                <option value="17">Large</option>
+                <option value="19">Extra large</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="card">
+          <h3>Privacy</h3>
+          <label class="check"><input type="checkbox" name="stealth" /> Hide Meeting Copilot windows from screen sharing, recordings and screenshots</label>
+          <small class="block">Works on Windows 10 (version 2004 or newer) and Windows 11. Test it once before a real meeting, see How to use.</small>
+        </div>
+
+        <div class="save-bar">
+          <span id="saveStatus" class="muted"></span>
+          <button type="submit" class="btn primary">Save settings</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Help -->
+    <section id="tab-help" class="tab">
+      <div class="help">
+        <div class="card">
+          <h3>Before your first meeting</h3>
+          <ol>
+            <li>In <b>Settings</b>, add a speech to text key (Groq is the fastest and cheapest) and an answers key (your Claude key works). Press <b>Test connection</b> on both.</li>
+            <li>On the <b>Meeting</b> tab, add your resume and pick your level, then add any documents the meeting may cover.</li>
+            <li>Ask a test question at the bottom of the Meeting tab.</li>
+            <li>Check the popup is hidden from screen sharing: start a meeting, share your entire screen in a Teams test call (or take a screenshot with Snipping Tool) and make sure the popup does not appear.</li>
+          </ol>
+        </div>
+        <div class="card">
+          <h3>The popup</h3>
+          <ul>
+            <li><b>Top bar</b> shows what was heard since the last answer. Press the blue send button to answer it now, or edit the text first. The clear button empties it.</li>
+            <li><b>Camera</b> takes a screenshot of your screen and answers what is on it. Type in the second box first to say what you need, for example "explain this diagram".</li>
+            <li><b>Second box</b> is for typing any question yourself. The arrows move between earlier answers.</li>
+            <li><b>Eye</b> collapses the popup into a small floating button. Click the button to bring it back.</li>
+          </ul>
+          <table class="keys" id="hotkeyTable"></table>
+        </div>
+        <div class="card">
+          <h3>Tips</h3>
+          <ul>
+            <li>Keep the popup on a second monitor, or share a single window instead of your entire screen, for extra safety.</li>
+            <li>Wear headphones if you turn on the microphone, otherwise remote voices are heard twice.</li>
+            <li>When a question is about your experience and the resume does not cover it, the answer says so instead of making something up.</li>
+            <li>Meeting audio is sent to the speech to text provider you choose. Make sure that is fine with your company and the people in the meeting.</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="audio.js"></script>
+  <script src="setup.js"></script>
+</body>
+</html>

@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:" />
+  <title>Meeting Copilot popup</title>
+  <link rel="stylesheet" href="overlay.css" />
+</head>
+<body>
+  <div id="full" class="shell">
+    <header class="bar">
+      <div class="logo" title="Meeting Copilot">MC</div>
+      <button id="listenBtn" class="tile listen" title="Pause or resume listening">
+        <svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+      </button>
+      <div id="statusLine" class="status">Ready</div>
+      <div class="spacer"></div>
+      <button id="collapseBtn" class="tile" title="Collapse into a small button">
+        <svg viewBox="0 0 24 24"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+      </button>
+      <button id="opacityBtn" class="tile" title="Change transparency">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+      </button>
+      <button id="ctBtn" class="tile" title="Click-through: let clicks pass to the window behind">
+        <svg viewBox="0 0 24 24"><path d="M3 3l7.07 16.97 2.51-7.39 7.39-2.51L3 3z"/></svg>
+      </button>
+      <button id="hideBtn" class="tile" title="Hide the popup">
+        <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+      </button>
+      <button id="endBtn" class="end" title="End meeting and save notes">End</button>
+    </header>
+
+    <div class="row">
+      <button id="shotBtn" class="tile cam" title="Take a screenshot and answer what is on screen">
+        <svg viewBox="0 0 24 24"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
+      </button>
+      <input id="liveInput" class="field" placeholder="Listening to system audio..." autocomplete="off" spellcheck="false" />
+      <button id="liveClear" class="tile" title="Clear what was heard">
+        <svg viewBox="0 0 24 24"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><path d="M18 9l-6 6M12 9l6 6"/></svg>
+      </button>
+      <button id="liveSend" class="send" title="Answer what was heard">
+        <svg viewBox="0 0 24 24"><path class="fill" d="M5 3l15 9-15 9 3-9z"/></svg>
+      </button>
+    </div>
+
+    <div class="row">
+      <div class="nav">
+        <button id="prevBtn" class="arrow" title="Previous answer"><svg viewBox="0 0 24 24"><path d="M19 12H5M12 19l-7-7 7-7"/></svg></button>
+        <span id="navCount">0 / 0</span>
+        <button id="nextBtn" class="arrow" title="Next answer"><svg viewBox="0 0 24 24"><path d="M5 12h14M12 5l7 7-7 7"/></svg></button>
+      </div>
+      <input id="askInput" class="field" placeholder="Type a question manually..." autocomplete="off" spellcheck="false" />
+      <button id="askClear" class="tile" title="Clear">
+        <svg viewBox="0 0 24 24"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><path d="M18 9l-6 6M12 9l6 6"/></svg>
+      </button>
+      <button id="askSend" class="send" title="Ask">
+        <svg viewBox="0 0 24 24"><path class="fill" d="M5 3l15 9-15 9 3-9z"/></svg>
+      </button>
+    </div>
+
+    <div id="answerView" class="answer-view">
+      <div id="emptyState" class="empty">
+        <h2>Features</h2>
+        <table class="features">
+          <thead><tr><th>Control</th><th>What it does</th><th>Shortcut</th></tr></thead>
+          <tbody id="featureRows"></tbody>
+        </table>
+      </div>
+      <div id="card" class="card hidden">
+        <div class="q"><span id="qTag" class="tag"></span><span id="qText" class="qtext"></span></div>
+        <img id="qThumb" class="thumb hidden" alt="Screenshot that was sent" />
+        <div id="aBody" class="a"></div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <div id="bubble" class="bubble hidden">
+    <button id="expandBtn" title="Expand">MC</button>
+  </div>
+
+  <script src="overlay.js"></script>
+</body>
+</html>
