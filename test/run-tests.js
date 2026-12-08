@@ -289,6 +289,7 @@ test('providers: errors are sorted so the right fallback happens', () => {
   assert.strictEqual(k(400, 'image_url is only supported by certain models'), 'vision');
   assert.strictEqual(k(413, 'Request too large for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Requested 21000'), 'too_large');
   assert.strictEqual(k(429, 'Request too large for model `openai/gpt-oss-120b` in organization on tokens per minute (TPM)'), 'too_large');
+  assert.strictEqual(k(429, 'Rate limit reached for model `openai/gpt-oss-120b` on tokens per minute (TPM): Limit 8000, Used 6100, Requested 2500. Please try again in 4.2s.'), 'rate');
 });
 
 /* ---------------- engine selection and fallback ---------------- */
