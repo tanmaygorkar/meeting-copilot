@@ -261,6 +261,20 @@ test('providers: request shapes for OpenAI, Groq, Claude and Gemini', async () =
   assert.match(b.contents[0].parts[0].text, /Power BI/);
 });
 
+test('providers: Gemini 3 thinks minimally, and a model that refuses the setting is asked again without it', async () => {
+  let n = 0;
+  const f = fakeFetch((url, init) => {
+    const b = json(init.body);
+    if (b.generationConfig.thinkingConfig && ++n === 1) return { status: 400, body: { error: { message: 'Thinking level is not supported for this model.' } } };
+    return { sse: gemSSE('ok') };
+  });
+  assert.strictEqual(await collect(providers.geminiChat({ endpoint: 'studio', apiKey: 'AQ.1', model: 'gemini-3.5-flash', system: 's', user: 'q', fetchImpl: f })), 'ok');
+  assert.deepStrictEqual(json(f.calls[0].body).generationConfig.thinkingConfig, { thinkingLevel: 'minimal' });
+  assert.strictEqual(json(f.calls[1].body).generationConfig.thinkingConfig, undefined);
+  await collect(providers.geminiChat({ endpoint: 'studio', apiKey: 'AQ.1', model: 'gemini-2.5-flash', system: 's', user: 'q', fetchImpl: f }));
+  assert.deepStrictEqual(json(f.calls.at(-1).body).generationConfig.thinkingConfig, { thinkingBudget: 0 });
+});
+
 test('providers: errors are sorted so the right fallback happens', () => {
   const k = providers.classify;
   assert.strictEqual(k(401, 'Incorrect API key'), 'auth');
@@ -321,8 +335,8 @@ test('engines: the v1.0 bug (a speech model picked for answers) now recovers by 
   const store = memStore({ groq: 'gsk_1' }, { engines: { stt: 'auto', answers: 'groq' }, models: { groq: 'whisper-large-v3-turbo' } });
   const ai = new AI({ store, fetchImpl: f });
   assert.strictEqual(await ask(ai), 'A pivot table summarises data.');
-  assert.strictEqual(ai.last.chat.model, 'llama-3.3-70b-versatile');
-  assert.strictEqual(store.peek().resolved['groq:chat'], 'llama-3.3-70b-versatile', 'working model remembered');
+  assert.strictEqual(ai.last.chat.model, 'openai/gpt-oss-120b');
+  assert.strictEqual(store.peek().resolved['groq:chat'], 'openai/gpt-oss-120b', 'working model remembered');
 });
 
 test('engines: missing model, bad key, no credit and outages all fall through to something that works', async () => {
@@ -332,23 +346,23 @@ test('engines: missing model, bad key, no credit and outages all fall through to
       if (m === 'gpt-4.1-mini') return { status: 404, body: { error: { message: 'The model gpt-4.1-mini does not exist' } } };
       return { status: 429, body: { error: { message: 'You exceeded your current quota, please check your plan and billing details' } } };
     }
-    if (url.includes('aiplatform.googleapis.com')) return { status: 401, body: [{ error: { message: 'API keys are not supported by this API', status: 'UNAUTHENTICATED' } }] };
-    if (url.includes('generativelanguage.googleapis.com')) return { sse: gemSSE('From ', 'Gemini') };
+    if (url.includes('generativelanguage.googleapis.com')) return { status: 400, body: [{ error: { message: 'API key not valid. Please pass a valid API key.', status: 'INVALID_ARGUMENT' } }] };
+    if (url.includes('aiplatform.googleapis.com')) return { sse: gemSSE('From ', 'Gemini') };
     return { status: 500, body: {} };
   });
   const store = memStore({ openai: 'sk-1', gemini: 'AQ.1', groq: 'gsk_1' });
   const ai = new AI({ store, fetchImpl: f });
   assert.strictEqual(await ask(ai), 'From Gemini');
-  assert.deepStrictEqual(ai.last.chat, { engine: 'gemini', model: 'gemini-2.5-flash', label: 'Google Gemini' });
-  assert.strictEqual(store.peek().resolved['gemini:endpoint'], 'studio', 'the Gemini endpoint that worked is remembered');
+  assert.deepStrictEqual(ai.last.chat, { engine: 'gemini', model: 'gemini-3.5-flash', label: 'Google Gemini' });
+  assert.strictEqual(store.peek().resolved['gemini:endpoint'], 'vertex', 'the Gemini endpoint that worked is remembered');
   const tried = f.calls.map((c) => c.url.split('/')[2]);
-  assert.deepStrictEqual(tried, ['api.openai.com', 'api.openai.com', 'aiplatform.googleapis.com', 'generativelanguage.googleapis.com']);
+  assert.deepStrictEqual(tried, ['api.openai.com', 'api.openai.com', 'generativelanguage.googleapis.com', 'aiplatform.googleapis.com']);
 
   // next time it goes straight to the remembered endpoint
   f.calls.length = 0;
   await ask(new AI({ store: memStore({ gemini: 'AQ.1' }, { resolved: store.peek().resolved }), fetchImpl: f }));
   assert.strictEqual(f.calls.length, 1);
-  assert.match(f.calls[0].url, /generativelanguage/);
+  assert.match(f.calls[0].url, /aiplatform/);
 });
 
 test('engines: a short rate limit is retried once on the same service', async () => {
@@ -380,7 +394,7 @@ test('engines: screenshots go to a model that can see, hearing falls back across
 
   const groqOnly = new AI({ store: memStore({ groq: 'gsk_1' }), fetchImpl: f });
   await groqOnly.complete({ systemBlocks: [{ text: 's' }], user: 'what is on screen', images: [{ mediaType: 'image/jpeg', data: 'QUJD' }] });
-  assert.strictEqual(json(f.calls.at(-1).init.body).model, 'meta-llama/llama-4-scout-17b-16e-instruct');
+  assert.strictEqual(json(f.calls.at(-1).init.body).model, 'qwen/qwen3.8-27b');
 });
 
 test('engines: Test all engines reports each service on its own', async () => {
@@ -398,6 +412,47 @@ test('engines: Test all engines reports each service on its own', async () => {
   assert.match(by.groq.answers.error, /Invalid API Key/);
   assert.strictEqual(by.gemini.hasKey, false);
   assert(!by.anthropic.stt, 'Claude has no hearing test');
+});
+
+
+test('engines: a service with no credit is set aside, so the next questions go straight to one that works', async () => {
+  const f = fakeFetch((url) => (url.includes('openai.com')
+    ? { status: 429, body: { error: { message: 'You have no credits remaining. Add credits to continue using the API' } } }
+    : { sse: oaiSSE('From Groq') }));
+  const store = memStore({ openai: 'sk-1', groq: 'gsk_1' });
+  const ai = new AI({ store, fetchImpl: f });
+  assert.strictEqual(await ask(ai), 'From Groq');
+  const first = f.calls.filter((c) => c.url.includes('openai.com')).length;
+  assert.strictEqual(first, 1, 'no credit is not retried on other OpenAI models');
+  f.calls.length = 0;
+  assert.strictEqual(await ask(ai), 'From Groq');
+  assert(f.calls.every((c) => c.url.includes('groq.com')), 'OpenAI waits at the back of the line');
+  assert.deepStrictEqual(ai.order('chat'), ['groq', 'openai']);
+  // a new OpenAI key is tried first again at once
+  const s2 = memStore({ openai: 'sk-new', groq: 'gsk_1' });
+  ai.store = s2;
+  assert.deepStrictEqual(ai.order('chat'), ['openai', 'groq']);
+});
+
+test('engines: when every listed model has been retired, the service is asked which models it has', async () => {
+  const f = fakeFetch((url, init) => {
+    if (url.endsWith('/models')) return { body: { data: [{ id: 'whisper-large-v3' }, { id: 'meta-llama/llama-prompt-guard-2-22m' }, { id: 'openai/gpt-oss-20b' }, { id: 'openai/gpt-oss-120b' }] } };
+    const m = json(init.body).model;
+    if (!/gpt-oss/.test(m)) return { status: 404, body: { error: { message: `The model \`${m}\` does not exist or you do not have access to it.` } } };
+    return { sse: oaiSSE(`answer from ${m}`) };
+  });
+  const store = memStore({ groq: 'gsk_1' });
+  const ai = new AI({ store, fetchImpl: f });
+  // pretend the defaults are all gone
+  const saved = ENGINES.groq.chat;
+  ENGINES.groq.chat = ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'];
+  try {
+    assert.strictEqual(await ask(ai), 'answer from openai/gpt-oss-120b');
+    assert.strictEqual(store.peek().resolved['groq:chat'], 'openai/gpt-oss-120b', 'the found model is remembered');
+    assert.strictEqual(json(f.calls.at(-1).init.body).reasoning_effort, 'low', 'gpt-oss thinks briefly');
+  } finally {
+    ENGINES.groq.chat = saved;
+  }
 });
 
 /* ---------------- store ---------------- */
