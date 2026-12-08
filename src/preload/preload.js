@@ -3,7 +3,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const EVENTS = new Set([
   'copilot:event', 'meeting:started', 'meeting:ended', 'audio:control', 'overlay:status',
-  'overlay:nav', 'overlay:focusAsk', 'overlay:collapsed', 'settings:changed'
+  'overlay:nav', 'overlay:focusAsk', 'overlay:collapsed', 'overlay:trim', 'settings:changed'
 ]);
 
 const invoke = (ch, ...args) => ipcRenderer.invoke(ch, ...args);
@@ -25,11 +25,13 @@ contextBridge.exposeInMainWorld('api', {
   docSections: (docId) => invoke('docs:sections', docId),
   pathForFile: (file) => webUtils.getPathForFile(file),
 
-  testLLM: () => invoke('test:llm'),
-  testSTT: () => invoke('test:stt'),
+  addKey: (key) => invoke('keys:add', key),
+  removeKey: (engine) => invoke('keys:remove', engine),
+  testAI: () => invoke('ai:test'),
   askMicPermission: () => invoke('perm:mic'),
 
-  ask: (text, origin) => invoke('copilot:ask', text, origin),
+  ask: (text, origin, tag) => invoke('copilot:ask', text, origin, tag),
+  trim: (text) => invoke('copilot:trim', text),
   answerNow: () => invoke('copilot:answerNow'),
   clearBuffer: () => invoke('copilot:clearBuffer'),
   screenshot: (note) => invoke('copilot:screenshot', note),
