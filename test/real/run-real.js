@@ -360,6 +360,9 @@ async function appFlows(speech) {
     while (busy > 0 && Date.now() - t0 < ms) await sleep(100);
   };
   const answersSince = (n) => events.slice(n).filter((e) => e.type === 'answer-end');
+  const said = (a) => (a ? `${a.text.slice(0, 160)}${a.error ? ` ERROR: ${a.error}` : ''} by ${a.engine || 'nobody'}` : 'no answer');
+  const firstWords = (n, t0) => { const d = events.slice(n).find((e) => e.type === 'answer-delta' && e.delta.trim()); return d ? (d.at - t0) / 1000 : 0; };
+  const pause = () => sleep(Number(process.env.MC_TEST_PAUSE_MS || 4000)); // people pause between questions
   copilot.startSession();
 
   // Heard speech, in automatic mode
@@ -370,6 +373,7 @@ async function appFlows(speech) {
     docs: { want: (a) => a && /\b(3|three)\b/i.test(a.text), say: 'document question answered (3 retry attempts)' }
   };
   for (const u of UTTERANCES) {
+    await pause();
     const n = events.length;
     const t0 = Date.now();
     await copilot.handleUtterance({ source: 'meeting', pcm: speech[u.id], sampleRate: 16000, startedAt: t0 });
@@ -392,24 +396,30 @@ async function appFlows(speech) {
   }
 
   // Typed question
+  await pause();
   let n = events.length;
+  let t0 = Date.now();
   copilot.ask('What is the difference between INNER JOIN and LEFT JOIN?', { origin: 'overlay' });
   await idle();
   let a = answersSince(n)[0];
-  record(S, 'typed question answered', a && /match/i.test(a.text) && /(all|every)/i.test(a.text) ? 'pass' : 'fail', a ? `${a.text.slice(0, 160)} by ${a.engine}` : 'no answer');
+  record(S, 'typed question answered', a && /match/i.test(a.text) && /(all|every)/i.test(a.text) ? 'pass' : 'fail', `${said(a)}; first words after ${firstWords(n, t0).toFixed(1)} s`);
 
   // Screenshot (the app sends a JPEG of the screen)
   const jpg = fs.readFileSync(path.join(FIX, 'slide-sql.jpg')).toString('base64');
+  await pause();
   n = events.length;
+  t0 = Date.now();
   copilot.screenshot({ image: jpg, thumb: null });
   await idle();
   a = answersSince(n)[0];
-  record(S, 'screenshot answered from what is on screen', a && /region/i.test(a.text) && /(total|sum)/i.test(a.text) ? 'pass' : 'fail', a ? `${a.text.slice(0, 160)} by ${a.engine}` : 'no answer');
+  record(S, 'screenshot answered from what is on screen', a && /region/i.test(a.text) && /(total|sum)/i.test(a.text) ? 'pass' : 'fail', `${said(a)}; first words after ${firstWords(n, t0).toFixed(1)} s`);
+  await pause();
   n = events.length;
+  t0 = Date.now();
   copilot.screenshot({ image: jpg, thumb: null, note: 'which clause groups the rows?' });
   await idle();
   a = answersSince(n)[0];
-  record(S, 'screenshot with a typed focus', a && /GROUP BY/i.test(a.text) ? 'pass' : 'fail', a ? a.text.slice(0, 160) : 'no answer');
+  record(S, 'screenshot with a typed focus', a && /GROUP BY/i.test(a.text) ? 'pass' : 'fail', `${said(a)}; first words after ${firstWords(n, t0).toFixed(1)} s`);
 
   // Backspace: keep only the question
   store.saveSettings({ answerMode: 'manual' });
@@ -430,11 +440,13 @@ async function appFlows(speech) {
   }
   copilot.endSession();
 
-  // A document as big as a real functional spec, with one fact in the middle
-  {
+  // Documents as big as real functional specs, with one fact in the middle: one small enough to be
+  // sent whole with every question, one so big that only the best matching sections are sent.
+  for (const sections of [24, 60]) {
     const topics = ['Login', 'Agent states', 'Queue routing', 'Wrap up codes', 'Reports', 'Dialer pacing', 'Recording', 'Audit trail', 'SLA alerts', 'Wallboard'];
+    const middle = Math.round(sections / 2);
     let md = '# AcmeConnect Contact Center Functional Specification\n\n';
-    for (let i = 1; i <= 40; i++) {
+    for (let i = 1; i <= sections; i++) {
       const t = topics[i % topics.length];
       md += `## ${i} ${t} rules, part ${Math.ceil(i / 10)}\n\n`;
       for (let k = 1; k <= 6; k++) {
@@ -442,25 +454,27 @@ async function appFlows(speech) {
           `When a rule fails the system shows a clear message, writes an audit entry with the user, time and old and new values, ` +
           `and the configuration can be changed by an administrator without a release. Default values come from the tenant settings.\n\n`;
       }
-      if (i === 21) md += '21.7 VIP callbacks that are not answered escalate to the supervisor after 47 minutes, and the supervisor gets a desktop alert.\n\n';
+      if (i === middle) md += `${i}.7 VIP callbacks that are not answered escalate to the supervisor after 47 minutes, and the supervisor gets a desktop alert.\n\n`;
     }
-    const file = path.join(os.tmpdir(), 'AcmeConnect_Full_FS.md');
+    const file = path.join(os.tmpdir(), `AcmeConnect_FS_${sections}.md`);
     fs.writeFileSync(file, md);
     const big = await ingestFile(file, { docId: 'bigfs' });
     store.addDoc({ id: 'bigfs', name: big.name, ext: big.ext, size: md.length, chars: big.chars, chunks: big.chunks });
     copilot.retrieval = new Retrieval(store);
-    let n = events.length;
-    const t0 = Date.now();
+    const mode = copilot.retrieval.buildContext('VIP callbacks escalate', { contextMode: 'auto', fullDocCharLimit: store.getSettings().fullDocCharLimit }).mode;
+    await pause();
+    const n2 = events.length;
+    const t1 = Date.now();
     copilot.ask('After how many minutes do unanswered VIP callbacks escalate to the supervisor?', { origin: 'setup' });
     await idle();
-    const st = events.slice(n).find((e) => e.type === 'answer-start');
-    const a = answersSince(n)[0];
-    const secs = st ? (st.at - t0) / 1000 : 0;
-    record(S, `large document (${Math.round(big.chars / 1000)}k characters): finds a fact in the middle`, a && /\b47\b/.test(a.text) ? 'pass' : 'fail',
-      a ? `${a.text.slice(0, 140)} by ${a.engine}; first words after ${secs.toFixed(1)} s` : 'no answer');
-    if (st) record(S, 'large document: speed', secs <= 6 ? 'pass' : secs <= 12 ? 'warn' : 'fail', `${secs.toFixed(1)} s to first words`);
+    const a2 = answersSince(n2)[0];
+    const secs = firstWords(n2, t1);
+    const label = `document of ${Math.round(big.chars / 1000)}k characters (${mode === 'full' ? 'sent whole' : 'best sections'})`;
+    record(S, `${label}: finds a fact in the middle`, a2 && /\b47\b/.test(a2.text) ? 'pass' : 'fail', `${said(a2)}; first words after ${secs.toFixed(1)} s`);
+    if (a2 && !a2.error) record(S, `${label}: speed`, secs <= 6 ? 'pass' : secs <= 12 ? 'warn' : 'fail', `${secs.toFixed(1)} s to first words`);
     store.removeDoc('bigfs');
   }
+  copilot.retrieval = new Retrieval(store);
 
   // Fallback: a broken key in first place is skipped automatically
   const others = Object.keys(KEYS).filter((e) => e !== 'openai');
