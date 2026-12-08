@@ -4,14 +4,14 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const http = require('http');
 
 const { ingestFile, sectionsFromHtml, sectionsFromPlain } = require('../src/main/ingest');
 const { Retrieval, normalizeQuery } = require('../src/main/retrieval');
-const { isLikelyQuestion, isNoise } = require('../src/main/questions');
+const { isLikelyQuestion, isNoise, extractQuestion } = require('../src/main/questions');
 const { pcm16ToWav, buildMultipart } = require('../src/main/audio-utils');
 const { parseSSE } = require('../src/main/sse');
 const providers = require('../src/main/providers');
+const { AI, ENGINES, detectEngine } = require('../src/main/ai');
 const { Store } = require('../src/main/store');
 const { Copilot } = require('../src/main/copilot');
 const { buildPrompt } = require('../src/main/prompts');
@@ -178,98 +178,264 @@ test('SSE parser handles split chunks and CRLF', async () => {
 
 /* ---------------- providers against a local mock server ---------------- */
 
-function mockServer(handler) {
-  return new Promise((resolve) => {
-    const srv = http.createServer(handler);
-    srv.listen(0, '127.0.0.1', () => resolve({ srv, url: `http://127.0.0.1:${srv.address().port}` }));
-  });
+/* ---------------- AI services (fake fetch, real request shapes) ---------------- */
+
+/** A fetch stand-in: routes(url, init) returns { status, body, sse } and every call is recorded. */
+function fakeFetch(routes) {
+  const calls = [];
+  const fn = async (url, init = {}) => {
+    const call = { url: String(url), init, headers: init.headers || {}, body: init.body };
+    calls.push(call);
+    const r = await routes(call.url, init, calls);
+    if (r instanceof Error) throw r;
+    const status = r.status || 200;
+    if (r.sse) {
+      return new Response(streamFrom(Array.isArray(r.sse) ? r.sse : [r.sse]), { status, headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return new Response(typeof r.body === 'string' ? r.body : JSON.stringify(r.body || {}), { status, headers: { 'Content-Type': 'application/json' } });
+  };
+  fn.calls = calls;
+  return fn;
 }
+const oaiSSE = (...pieces) => pieces.map((p) => `data: ${JSON.stringify({ choices: [{ delta: { content: p } }] })}\n\n`).concat('data: [DONE]\n\n');
+const gemSSE = (...pieces) => pieces.map((p) => `data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: p }] } }] })}\n\n`);
+const collect = async (gen) => { let s = ''; for await (const d of gen) s += d; return s; };
+const json = (o) => JSON.parse(typeof o === 'string' ? o : Buffer.from(o).toString());
 
-function readBody(req) {
-  return new Promise((r) => { const parts = []; req.on('data', (d) => parts.push(d)); req.on('end', () => r(Buffer.concat(parts))); });
-}
-
-test('providers: anthropic streaming, openai streaming, azure + whisper + deepgram requests', async () => {
-  const seen = [];
-  const { srv, url } = await mockServer(async (req, res) => {
-    const body = await readBody(req);
-    seen.push({ url: req.url, headers: req.headers, body });
-    if (req.url === '/bad/chat/completions') {
-      res.writeHead(401); res.end('{"error":{"message":"bad key"}}');
-    } else if (req.url === '/v1/messages') {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.write('event: message_start\ndata: {"type":"message_start"}\n\n');
-      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Max "}}\n\n');
-      res.end('event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"3 retries."}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n');
-    } else if (req.url.includes('chat/completions')) {
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      res.end('data: {"choices":[{"delta":{"content":"Hello"}}]}\n\ndata: {"choices":[{"delta":{"content":" there"}}]}\n\ndata: [DONE]\n\n');
-    } else if (req.url.includes('audio/transcriptions')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end('{"text":"what is the retry count"}');
-    } else if (req.url.startsWith('/v1/listen')) {
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end('{"results":{"channels":[{"alternatives":[{"transcript":"deepgram text"}]}]}}');
-    } else { res.writeHead(404); res.end(); }
+test('providers: request shapes for OpenAI, Groq, Claude and Gemini', async () => {
+  const f = fakeFetch((url) => {
+    if (url.includes('/messages')) {
+      return { sse: ['event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Max "}}\n\n',
+        'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"3 retries."}}\n\n'] };
+    }
+    if (url.includes('chat/completions')) return { sse: oaiSSE('Hello', ' there') };
+    if (url.includes('audio/transcriptions')) return { body: { text: 'what is the retry count' } };
+    if (url.includes(':streamGenerateContent')) return { sse: gemSSE('Gem', 'ini') };
+    if (url.includes(':generateContent')) return { body: { candidates: [{ content: { parts: [{ text: 'what is a pivot table' }] } }] } };
+    return { status: 404, body: { error: { message: 'no route' } } };
   });
-  try {
-    const collect = async (gen) => { let s = ''; for await (const d of gen) s += d; return s; };
-    const sys = [{ text: 'rules' }, { text: 'fs', cache: true }, { text: '' }];
+  const sys = [{ text: 'rules' }, { text: 'docs', cache: true }];
+  const img = [{ mediaType: 'image/jpeg', data: 'QUJD' }];
 
-    assert.strictEqual(await collect(providers.streamChat({ provider: 'anthropic', baseUrl: url + '/v1', model: 'claude-x', apiKey: 'k1' }, { systemBlocks: sys, user: 'q' })), 'Max 3 retries.');
-    const a = JSON.parse(seen.at(-1).body);
-    assert.strictEqual(seen.at(-1).headers['x-api-key'], 'k1');
-    assert.strictEqual(a.system.length, 2);
-    assert.deepStrictEqual(a.system[1].cache_control, { type: 'ephemeral' });
+  assert.strictEqual(await collect(providers.anthropicChat({ apiKey: 'sk-ant-1', model: 'claude-haiku-5-5', systemBlocks: sys, user: 'q', images: img, fetchImpl: f })), 'Max 3 retries.');
+  let c = f.calls.at(-1);
+  assert.strictEqual(c.url, 'https://api.anthropic.com/v1/messages');
+  assert.strictEqual(c.headers['x-api-key'], 'sk-ant-1');
+  let b = json(c.body);
+  assert.deepStrictEqual(b.system[1].cache_control, { type: 'ephemeral' });
+  assert.deepStrictEqual(b.messages[0].content[0], { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'QUJD' } });
 
-    assert.strictEqual(await collect(providers.streamChat({ provider: 'groq', baseUrl: url + '/openai/v1', model: 'llama', apiKey: 'k2' }, { systemBlocks: sys, user: 'q' })), 'Hello there');
-    assert.strictEqual(seen.at(-1).headers.authorization, 'Bearer k2');
+  assert.strictEqual(await collect(providers.openaiChat({ baseUrl: 'https://api.groq.com/openai/v1', apiKey: 'gsk_1', model: 'llama-3.3-70b-versatile', system: 'rules', user: 'q', images: img, fetchImpl: f })), 'Hello there');
+  c = f.calls.at(-1);
+  assert.strictEqual(c.url, 'https://api.groq.com/openai/v1/chat/completions');
+  assert.strictEqual(c.headers.Authorization, 'Bearer gsk_1');
+  b = json(c.body);
+  assert.deepStrictEqual(b.messages[1].content[1], { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,QUJD' } });
+  assert(!('max_tokens' in b) && !('temperature' in b), 'no parameters that newer models reject');
 
-    // screenshots: image blocks in both API styles
-    const img = [{ mediaType: 'image/jpeg', data: 'QUJD' }];
-    await collect(providers.streamChat({ provider: 'anthropic', baseUrl: url + '/v1', model: 'c', apiKey: 'k' }, { systemBlocks: sys, user: 'what is this', images: img }));
-    const ac = JSON.parse(seen.at(-1).body).messages[0].content;
-    assert.deepStrictEqual(ac[0], { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 'QUJD' } });
-    assert.deepStrictEqual(ac[1], { type: 'text', text: 'what is this' });
-    await collect(providers.streamChat({ provider: 'openai', baseUrl: url + '/openai/v1', model: 'g', apiKey: 'k' }, { systemBlocks: sys, user: 'what is this', images: img }));
-    const oc = JSON.parse(seen.at(-1).body).messages[1].content;
-    assert.deepStrictEqual(oc[1], { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,QUJD' } });
+  const wav = pcm16ToWav(new Int16Array(1600));
+  assert.strictEqual(await providers.openaiTranscribe({ baseUrl: 'https://api.openai.com/v1', apiKey: 'sk-1', model: 'gpt-4o-transcribe', language: 'en', prompt: 'Terms: IVR', wav, fetchImpl: f }), 'what is the retry count');
+  c = f.calls.at(-1);
+  const form = await new Request('http://x', { method: 'POST', body: c.body, headers: { 'Content-Type': c.headers['Content-Type'] } }).formData();
+  assert.strictEqual(form.get('model'), 'gpt-4o-transcribe');
+  assert.strictEqual(form.get('prompt'), 'Terms: IVR');
+  assert.strictEqual(form.get('language'), 'en');
+  assert.strictEqual((await form.get('file').arrayBuffer()).byteLength, wav.length);
 
-    await collect(providers.streamChat({ provider: 'azure', baseUrl: url, model: 'gpt-dep', apiKey: 'k3' }, { systemBlocks: sys, user: 'q' }));
-    assert.strictEqual(seen.at(-1).url, '/openai/deployments/gpt-dep/chat/completions?api-version=2024-10-21');
-    assert.strictEqual(seen.at(-1).headers['api-key'], 'k3');
+  // Gemini: AI Studio sends the key in a header, Vertex express in the URL
+  assert.strictEqual(await collect(providers.geminiChat({ endpoint: 'studio', apiKey: 'AIza1', model: 'gemini-2.5-flash', system: 'rules', user: 'q', images: img, fetchImpl: f })), 'Gemini');
+  c = f.calls.at(-1);
+  assert.strictEqual(c.url, 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse');
+  assert.strictEqual(c.headers['x-goog-api-key'], 'AIza1');
+  b = json(c.body);
+  assert.strictEqual(b.systemInstruction.parts[0].text, 'rules');
+  assert(b.contents[0].parts.some((p) => p.inlineData && p.inlineData.data === 'QUJD'), 'image sent inline');
+  assert.strictEqual(b.generationConfig.thinkingConfig.thinkingBudget, 0, 'no slow thinking for live answers');
 
-    await assert.rejects(collect(providers.streamChat({ provider: 'custom', baseUrl: url + '/bad', model: 'm', apiKey: 'x' }, { systemBlocks: sys, user: 'q' })), /401 \(check the API key\): bad key/);
-    await assert.rejects(collect(providers.streamChat({ provider: 'openai', model: 'm' }, { systemBlocks: sys, user: 'q' })), /add an API key/);
+  await collect(providers.geminiChat({ endpoint: 'vertex', apiKey: 'AQ.key', model: 'gemini-2.5-flash', system: 'rules', user: 'q', fetchImpl: f }));
+  assert.strictEqual(f.calls.at(-1).url, 'https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:streamGenerateContent?alt=sse&key=AQ.key');
 
-    const wav = pcm16ToWav(new Int16Array(1600));
-    assert.strictEqual(await providers.transcribe({ provider: 'groq', baseUrl: url + '/openai/v1', apiKey: 'g', language: 'en' }, wav, { prompt: 'Terms: IVR' }), 'what is the retry count');
-    const form = await new Request('http://x', { method: 'POST', body: seen.at(-1).body, headers: { 'Content-Type': seen.at(-1).headers['content-type'] } }).formData();
-    assert.strictEqual(form.get('model'), 'whisper-large-v3-turbo');
-    assert.strictEqual(form.get('prompt'), 'Terms: IVR');
-    assert.strictEqual((await form.get('file').arrayBuffer()).byteLength, wav.length);
+  assert.strictEqual(await providers.geminiTranscribe({ endpoint: 'studio', apiKey: 'AIza1', model: 'gemini-2.5-flash', wav, language: 'en', prompt: 'Terms: Power BI', fetchImpl: f }), 'what is a pivot table');
+  b = json(f.calls.at(-1).body);
+  assert.strictEqual(b.contents[0].parts[1].inlineData.mimeType, 'audio/wav');
+  assert.match(b.contents[0].parts[0].text, /Power BI/);
+});
 
-    assert.strictEqual(await providers.transcribe({ provider: 'deepgram', baseUrl: url + '/v1', apiKey: 'd' }, wav, { keyterms: ['IVR', 'AcmeConnect'] }), 'deepgram text');
-    assert.match(seen.at(-1).url, /model=nova-3.*keyterm=IVR&keyterm=AcmeConnect/);
-    assert.strictEqual(seen.at(-1).headers.authorization, 'Token d');
-  } finally {
-    srv.close();
-  }
+test('providers: errors are sorted so the right fallback happens', () => {
+  const k = providers.classify;
+  assert.strictEqual(k(401, 'Incorrect API key'), 'auth');
+  assert.strictEqual(k(403, 'PERMISSION_DENIED'), 'auth');
+  assert.strictEqual(k(400, 'API key not valid. Please pass a valid API key.'), 'auth');
+  assert.strictEqual(k(404, 'model not found'), 'model');
+  assert.strictEqual(k(400, 'The model `whisper-large-v3-turbo` does not support chat completions'), 'model');
+  assert.strictEqual(k(400, 'The model `llama-3.1-70b` has been decommissioned'), 'model');
+  assert.strictEqual(k(429, 'You exceeded your current quota, please check your plan and billing details'), 'quota');
+  assert.strictEqual(k(429, 'Rate limit reached'), 'rate');
+  assert.strictEqual(k(503, 'overloaded'), 'server');
+  assert.strictEqual(k(400, 'image_url is only supported by certain models'), 'vision');
+});
+
+/* ---------------- engine selection and fallback ---------------- */
+
+function memStore(keys, extra = {}) {
+  let s = { keys, engines: { stt: 'auto', answers: 'auto' }, models: {}, resolved: {}, language: 'en', ...extra };
+  return {
+    getSettings: () => JSON.parse(JSON.stringify(s)),
+    saveSettings: (p) => { s = { ...s, ...p, resolved: { ...s.resolved, ...(p.resolved || {}) } }; return s; },
+    peek: () => s
+  };
+}
+const ask = (ai, extra = {}) => ai.complete({ systemBlocks: [{ text: 'sys' }], user: 'What is a pivot table?', ...extra });
+
+test('engines: keys are recognised by their prefix', () => {
+  assert.strictEqual(detectEngine('sk-proj-abc'), 'openai');
+  assert.strictEqual(detectEngine('sk-abc'), 'openai');
+  assert.strictEqual(detectEngine('gsk_abc'), 'groq');
+  assert.strictEqual(detectEngine('AQ.Ab8RNabc'), 'gemini');
+  assert.strictEqual(detectEngine('AIzaSyabc'), 'gemini');
+  assert.strictEqual(detectEngine('sk-ant-api03-abc'), 'anthropic');
+  assert.strictEqual(detectEngine('  gsk_abc  '), 'groq');
+  assert.strictEqual(detectEngine('hello'), null);
+});
+
+test('engines: automatic order and a chosen engine', () => {
+  const all = { openai: 'sk-1', groq: 'gsk_1', gemini: 'AQ.1', anthropic: '' };
+  const ai = new AI({ store: memStore(all), fetchImpl: fakeFetch(() => ({})) });
+  assert.deepStrictEqual(ai.order('stt'), ['openai', 'groq', 'gemini']);
+  assert.deepStrictEqual(ai.order('chat'), ['openai', 'gemini', 'groq']);
+  const chosen = new AI({ store: memStore(all, { engines: { stt: 'groq', answers: 'gemini' } }), fetchImpl: fakeFetch(() => ({})) });
+  assert.deepStrictEqual(chosen.order('stt'), ['groq', 'openai', 'gemini']);
+  assert.deepStrictEqual(chosen.order('vision'), ['gemini', 'openai', 'groq']);
+  const claudeOnly = new AI({ store: memStore({ anthropic: 'sk-ant-1' }), fetchImpl: fakeFetch(() => ({})) });
+  assert.deepStrictEqual(claudeOnly.order('stt'), [], 'Claude cannot hear');
+  assert.deepStrictEqual(ai.models('gemini', 'stt'), ENGINES.gemini.stt);
+});
+
+test('engines: the v1.0 bug (a speech model picked for answers) now recovers by itself', async () => {
+  // Answers set to Groq with the Whisper model name, exactly what happened in v1.0.
+  const f = fakeFetch((url, init) => {
+    const body = json(init.body);
+    if (body.model === 'whisper-large-v3-turbo') return { status: 400, body: { error: { message: 'The model `whisper-large-v3-turbo` does not support chat completions' } } };
+    return { sse: oaiSSE('A pivot table ', 'summarises data.') };
+  });
+  const store = memStore({ groq: 'gsk_1' }, { engines: { stt: 'auto', answers: 'groq' }, models: { groq: 'whisper-large-v3-turbo' } });
+  const ai = new AI({ store, fetchImpl: f });
+  assert.strictEqual(await ask(ai), 'A pivot table summarises data.');
+  assert.strictEqual(ai.last.chat.model, 'llama-3.3-70b-versatile');
+  assert.strictEqual(store.peek().resolved['groq:chat'], 'llama-3.3-70b-versatile', 'working model remembered');
+});
+
+test('engines: missing model, bad key, no credit and outages all fall through to something that works', async () => {
+  const f = fakeFetch((url, init) => {
+    if (url.includes('api.openai.com')) {
+      const m = json(init.body).model;
+      if (m === 'gpt-4.1-mini') return { status: 404, body: { error: { message: 'The model gpt-4.1-mini does not exist' } } };
+      return { status: 429, body: { error: { message: 'You exceeded your current quota, please check your plan and billing details' } } };
+    }
+    if (url.includes('aiplatform.googleapis.com')) return { status: 401, body: [{ error: { message: 'API keys are not supported by this API', status: 'UNAUTHENTICATED' } }] };
+    if (url.includes('generativelanguage.googleapis.com')) return { sse: gemSSE('From ', 'Gemini') };
+    return { status: 500, body: {} };
+  });
+  const store = memStore({ openai: 'sk-1', gemini: 'AQ.1', groq: 'gsk_1' });
+  const ai = new AI({ store, fetchImpl: f });
+  assert.strictEqual(await ask(ai), 'From Gemini');
+  assert.deepStrictEqual(ai.last.chat, { engine: 'gemini', model: 'gemini-2.5-flash', label: 'Google Gemini' });
+  assert.strictEqual(store.peek().resolved['gemini:endpoint'], 'studio', 'the Gemini endpoint that worked is remembered');
+  const tried = f.calls.map((c) => c.url.split('/')[2]);
+  assert.deepStrictEqual(tried, ['api.openai.com', 'api.openai.com', 'aiplatform.googleapis.com', 'generativelanguage.googleapis.com']);
+
+  // next time it goes straight to the remembered endpoint
+  f.calls.length = 0;
+  await ask(new AI({ store: memStore({ gemini: 'AQ.1' }, { resolved: store.peek().resolved }), fetchImpl: f }));
+  assert.strictEqual(f.calls.length, 1);
+  assert.match(f.calls[0].url, /generativelanguage/);
+});
+
+test('engines: a short rate limit is retried once on the same service', async () => {
+  let n = 0;
+  const f = fakeFetch(() => (++n === 1 ? { status: 429, body: { error: { message: 'Rate limit reached, try again in 1s' } } } : { sse: oaiSSE('ok') }));
+  const ai = new AI({ store: memStore({ openai: 'sk-1' }), fetchImpl: f });
+  assert.strictEqual(await ask(ai), 'ok');
+  assert.strictEqual(f.calls.length, 2);
+});
+
+test('engines: when everything fails the message says why for each service', async () => {
+  const f = fakeFetch((url) => (url.includes('groq') ? { status: 401, body: { error: { message: 'Invalid API Key' } } } : { status: 429, body: { error: { message: 'insufficient_quota' } } }));
+  const ai = new AI({ store: memStore({ openai: 'sk-1', groq: 'gsk_1' }), fetchImpl: f });
+  await assert.rejects(ask(ai), (e) => e.kind === 'all_failed' && /OpenAI/.test(e.message) && /Groq/.test(e.message) && /Invalid API Key/.test(e.message));
+  await assert.rejects(ask(new AI({ store: memStore({}), fetchImpl: f })), /Add an AI key/);
+  await assert.rejects(new AI({ store: memStore({ anthropic: 'sk-ant-1' }), fetchImpl: f }).transcribe(Buffer.alloc(10)), /needs an OpenAI, Groq or Gemini key/);
+});
+
+test('engines: screenshots go to a model that can see, hearing falls back across services', async () => {
+  const f = fakeFetch((url, init) => {
+    if (url.includes('audio/transcriptions')) {
+      return url.includes('openai.com') ? { status: 401, body: { error: { message: 'Incorrect API key provided' } } } : { body: { text: 'what is a pivot table' } };
+    }
+    return { sse: oaiSSE('It shows a GROUP BY query.') };
+  });
+  const ai = new AI({ store: memStore({ openai: 'sk-bad', groq: 'gsk_1' }), fetchImpl: f });
+  assert.strictEqual(await ai.transcribe(Buffer.alloc(44)), 'what is a pivot table');
+  assert.deepStrictEqual(ai.last.stt, { engine: 'groq', model: 'whisper-large-v3', label: 'Groq' });
+
+  const groqOnly = new AI({ store: memStore({ groq: 'gsk_1' }), fetchImpl: f });
+  await groqOnly.complete({ systemBlocks: [{ text: 's' }], user: 'what is on screen', images: [{ mediaType: 'image/jpeg', data: 'QUJD' }] });
+  assert.strictEqual(json(f.calls.at(-1).init.body).model, 'meta-llama/llama-4-scout-17b-16e-instruct');
+});
+
+test('engines: Test all engines reports each service on its own', async () => {
+  const f = fakeFetch((url) => {
+    if (url.includes('groq')) return { status: 401, body: { error: { message: 'Invalid API Key' } } };
+    if (url.includes('audio/transcriptions')) return { body: { text: '' } };
+    return { sse: oaiSSE('OK') };
+  });
+  const rows = await new AI({ store: memStore({ openai: 'sk-1', groq: 'gsk_bad' }), fetchImpl: f }).testEngines({ wav: Buffer.alloc(44) });
+  const by = Object.fromEntries(rows.map((r) => [r.engine, r]));
+  assert.strictEqual(by.openai.answers.ok, true);
+  assert.strictEqual(by.openai.answers.model, 'gpt-4.1-mini');
+  assert.strictEqual(by.openai.stt.ok, true);
+  assert.strictEqual(by.groq.answers.ok, false);
+  assert.match(by.groq.answers.error, /Invalid API Key/);
+  assert.strictEqual(by.gemini.hasKey, false);
+  assert(!by.anthropic.stt, 'Claude has no hearing test');
 });
 
 /* ---------------- store ---------------- */
 
-test('store: keys are encrypted at rest and never returned unless asked', () => {
+test('store: keys are sorted by service, encrypted at rest and never sent to the windows', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcopilot-'));
   const store = new Store(dir, { safeStorage: fakeSafe });
-  store.saveSettings({ llm: { provider: 'anthropic', apiKey: 'sk-secret' }, userName: 'Tanmay' });
-  assert(!fs.readFileSync(path.join(dir, 'settings.json'), 'utf8').includes('sk-secret'));
-  assert.strictEqual(store.getSettings().llm.apiKey, '');
-  assert.strictEqual(store.getSettings().llm.hasKey, true);
-  store.saveSettings({ llm: { model: 'm2', apiKey: '' } }); // blank keeps the key
-  assert.strictEqual(new Store(dir, { safeStorage: fakeSafe }).getSettings({ withKeys: true }).llm.apiKey, 'sk-secret');
-  store.saveSettings({ llm: { clearKey: true } });
-  assert.strictEqual(store.getSettings().llm.hasKey, false);
+  assert.strictEqual(store.setKey('gsk_secret1'), 'groq');
+  assert.strictEqual(store.setKey(' AQ.secret2 '), 'gemini');
+  assert.throws(() => store.setKey('hello'), /does not look like/);
+  const raw = fs.readFileSync(path.join(dir, 'settings.json'), 'utf8');
+  assert(!raw.includes('secret1') && !raw.includes('secret2'), 'keys encrypted');
+  const s = store.getSettings();
+  assert.deepStrictEqual(s.keyStatus, { openai: false, groq: true, gemini: true, anthropic: false });
+  assert.strictEqual(s.keys.groq, '', 'windows never see keys');
+  assert.strictEqual(new Store(dir, { safeStorage: fakeSafe }).getSettings({ withKeys: true }).keys.gemini, 'AQ.secret2');
+  store.saveSettings({ keys: { groq: 'evil' }, engines: { answers: 'gemini' } });
+  assert.strictEqual(store.getSettings({ withKeys: true }).keys.groq, 'gsk_secret1', 'saveSettings cannot overwrite keys');
+  assert.strictEqual(store.getSettings().engines.answers, 'gemini');
+  store.removeKey('groq');
+  assert.strictEqual(store.getSettings().keyStatus.groq, false);
+});
+
+test('store: keys saved by version 1.0 move to the right service automatically', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'mcopilot-'));
+  const enc = (k) => 'enc:' + fakeSafe.encryptString(k).toString('base64');
+  fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({
+    userName: 'Tanmay',
+    stt: { provider: 'groq', apiKey: enc('gsk_old'), model: 'whisper-large-v3-turbo', language: 'en', baseUrl: 'https://api.groq.com/openai/v1' },
+    llm: { provider: 'groq', apiKey: enc('gsk_old'), model: 'whisper-large-v3-turbo', baseUrl: 'https://api.groq.com/openai/v1' }
+  }));
+  const store = new Store(dir, { safeStorage: fakeSafe });
+  const s = store.getSettings({ withKeys: true });
+  assert.strictEqual(s.keys.groq, 'gsk_old');
+  assert.strictEqual(s.userName, 'Tanmay');
+  assert.strictEqual(s.stt, undefined);
+  assert.strictEqual(s.llm, undefined);
+  assert.deepStrictEqual(s.engines, { stt: 'auto', answers: 'auto' }, 'the broken manual model choice is gone');
 });
 
 test('store: same file name replaces the older version', async () => {
@@ -290,23 +456,27 @@ test('store: same file name replaces the older version', async () => {
 
 /* ---------------- copilot end to end with fake providers ---------------- */
 
-function fakeProviders(replies) {
+function fakeAI(replies) {
   const calls = [];
+  const sttCalls = [];
   return {
     calls,
-    async transcribe() { return replies.stt.shift(); },
-    async *streamChat(cfg, opts) {
+    sttCalls,
+    last: { chat: { engine: 'openai', model: 'gpt-4.1-mini', label: 'OpenAI' } },
+    async transcribe(wav, opts) { sttCalls.push(opts); return replies.stt.shift(); },
+    async *chat(opts) {
       calls.push(opts);
       const r = replies.llm.shift();
       for (const piece of r.match(/.{1,4}/gs)) yield piece;
-    }
+    },
+    async complete(opts) { let t = ''; for await (const p of this.chat(opts)) t += p; return t.trim(); }
   };
 }
 
 test('copilot: auto answers questions, stays silent on NO_ANSWER and small talk, writes notes', async () => {
   const { store } = await makeStoreWithDocs();
   store.saveSettings({ answerMode: 'auto', userName: 'Tanmay', level: 'senior' });
-  const fake = fakeProviders({
+  const fake = fakeAI({
     stt: ['Okay let us start.', 'Tell me about a project where you owned the requirements.', 'Is lunch at one?', 'Thank you.', 'And what is the max retry count for callbacks?'],
     llm: [
       'At Example Tech I wrote the specs for IVR and scheduled callbacks end to end.\n• Added acceptance criteria to every story\nSource: Resume',
@@ -314,7 +484,7 @@ test('copilot: auto answers questions, stays silent on NO_ANSWER and small talk,
       'Three retry attempts, ten minutes apart.\nSource: Sample_Spec.docx > 4 Callback Retry Rules'
     ]
   });
-  const copilot = new Copilot({ store, retrieval: new Retrieval(store), providerImpl: fake });
+  const copilot = new Copilot({ store, retrieval: new Retrieval(store), ai: fake });
   const events = [];
   copilot.on('event', (e) => events.push(e));
   copilot.startSession();
@@ -350,8 +520,8 @@ test('copilot: auto answers questions, stays silent on NO_ANSWER and small talk,
 test('copilot: live bar collects what was heard, send answers it, clear empties it', async () => {
   const { store } = await makeStoreWithDocs();
   store.saveSettings({ answerMode: 'manual' });
-  const fake = fakeProviders({ stt: ['so about the supervisor console', 'can they reassign callbacks', 'next topic is reports'], llm: ['Yes, supervisors can reassign any callback.'] });
-  const copilot = new Copilot({ store, retrieval: new Retrieval(store), providerImpl: fake });
+  const fake = fakeAI({ stt: ['so about the supervisor console', 'can they reassign callbacks', 'next topic is reports'], llm: ['Yes, supervisors can reassign any callback.'] });
+  const copilot = new Copilot({ store, retrieval: new Retrieval(store), ai: fake });
   const buffers = [];
   copilot.on('event', (e) => { if (e.type === 'buffer') buffers.push(e.text); });
   copilot.startSession();
@@ -370,8 +540,8 @@ test('copilot: live bar collects what was heard, send answers it, clear empties 
 
 test('copilot: screenshot sends the image, typed questions work without a meeting', async () => {
   const { store } = await makeStoreWithDocs({ resume: false });
-  const fake = fakeProviders({ stt: [], llm: ['The diagram shows the callback retry flow.\nSource: Screenshot', 'Templates: up to 250 per WABA account.'] });
-  const copilot = new Copilot({ store, retrieval: new Retrieval(store), providerImpl: fake });
+  const fake = fakeAI({ stt: [], llm: ['The diagram shows the callback retry flow.\nSource: Screenshot', 'Templates: up to 250 per WABA account.'] });
+  const copilot = new Copilot({ store, retrieval: new Retrieval(store), ai: fake });
   const events = [];
   copilot.on('event', (e) => events.push(e));
   copilot.startSession();
@@ -388,6 +558,46 @@ test('copilot: screenshot sends the image, typed questions work without a meetin
   assert.match(fake.calls[1].user, /TYPED QUESTION: template limit\?/);
   assert(!/MEETING TRANSCRIPT/.test(fake.calls[1].user), 'setup test questions do not include the meeting transcript');
   assert.strictEqual(fake.calls[1].images.length, 0);
+});
+
+test('keep only the question: drops the discussion before it', () => {
+  const cases = [
+    ['have you worked on table or power BI oky then what is pivot table', 'What is pivot table?'],
+    ['Have you worked on Tableau or Power BI? Okay. Then what is a pivot table?', 'What is a pivot table?'],
+    ['so we discussed the dashboard yesterday right so can you explain how you gathered requirements', 'Can you explain how you gathered requirements?'],
+    ['Nice. Achha, tell me about a time you handled a difficult stakeholder', 'Tell me about a time you handled a difficult stakeholder.'],
+    ['Can you tell me what a pivot table is', 'Can you tell me what a pivot table is?'],
+    ['okay fine and what is the difference between inner join and left join', 'What is the difference between inner join and left join?'],
+    ['Thanks for joining. Let us start.', 'Let us start.']
+  ];
+  for (const [heard, want] of cases) assert.strictEqual(extractQuestion(heard), want, heard);
+  assert.strictEqual(extractQuestion(''), '');
+});
+
+test('copilot: backspace gives the quick result at once and the AI clean up after', async () => {
+  const { store } = await makeStoreWithDocs();
+  store.saveSettings({ answerMode: 'manual' });
+  const fake = fakeAI({ stt: ['have you worked on table or power BI', 'oky then what is pivot table'], llm: ['"What is a pivot table?"', 'A pivot table summarises rows into groups.'] });
+  const copilot = new Copilot({ store, retrieval: new Retrieval(store), ai: fake });
+  const events = [];
+  copilot.on('event', (e) => events.push(e));
+  copilot.startSession();
+  await copilot.handleUtterance({ pcm: new Int16Array(10), startedAt: 1 });
+  await copilot.handleUtterance({ pcm: new Int16Array(10), startedAt: 2 });
+  // the second piece of speech is heard with the first one as context
+  assert.match(fake.sttCalls[1].prompt, /have you worked on table or power BI/);
+  const r = copilot.trimQuestion();
+  assert.strictEqual(r.quick, 'What is pivot table?');
+  await new Promise((res) => setTimeout(res, 20));
+  assert.match(fake.calls[0].user, /^Transcript:\nhave you worked on table or power BI oky then what is pivot table\n/);
+  const trimmed = events.find((e) => e.type === 'trimmed');
+  assert.deepStrictEqual({ id: trimmed.id, text: trimmed.text }, { id: r.id, text: 'What is a pivot table?' });
+
+  copilot.ask(trimmed.text, { origin: 'overlay', tag: 'Heard' });
+  await new Promise((res) => setTimeout(res, 20));
+  const start = events.find((e) => e.type === 'answer-start');
+  assert.strictEqual(start.tag, 'Heard');
+  assert.strictEqual(events.find((e) => e.type === 'answer-end').engine, 'OpenAI gpt-4.1-mini');
 });
 
 test('prompt keeps the system part stable across question types (for prompt caching)', () => {
