@@ -1,6 +1,8 @@
-name: Build installers
+name: Test and build installers
 
-# Every push to main builds the Windows and Mac installers on GitHub's own machines.
+# Runs when started by hand (Actions > Run workflow) or when a commit message contains [release].
+# It first tests the app with the real AI services (keys come from the repository secrets).
+# Only if every core check passes are the Windows and Mac installers built.
 # Each build publishes its files to the release for the version in package.json as soon as it
 # finishes, so one slow platform never holds back the other.
 on:
@@ -15,8 +17,50 @@ permissions:
   contents: write
 
 jobs:
+  test:
+    name: Test with real AI engines
+    if: ${{ github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release]') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Virtual screen for the app tests
+        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb
+      - name: App test with mock AI
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" npx electron --no-sandbox test/e2e/main-e2e.js
+      - name: Real AI services (every engine and model)
+        id: real
+        run: node test/real/run-real.js
+      - name: Real app with real AI (hears an interview, answers, screenshot, backspace)
+        if: ${{ !cancelled() && hashFiles('test/real/out/interview.wav') != '' }}
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" npx electron --no-sandbox test/e2e/real-e2e.js
+      - name: Keep the reports and screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            test/real/out/report.md
+            test/real/out/report.json
+            test/e2e/out-real/
+            test/e2e/out/*.png
+          if-no-files-found: ignore
+
   build:
     name: Build on ${{ matrix.os }}
+    needs: test
     strategy:
       fail-fast: false
       matrix:
