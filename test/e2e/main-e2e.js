@@ -35,6 +35,8 @@ function speechLikeWav(file) {
 }
 const fakeSpeech = process.env.MC_FAKE_AUDIO || path.join(OUT, 'fake-speech.wav');
 if (!process.env.MC_FAKE_AUDIO) speechLikeWav(fakeSpeech);
+// GitHub's Linux machines have no GPU: window pictures fail with UnknownVizError unless drawn in software.
+if (process.env.CI) app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
 app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
 app.commandLine.appendSwitch('use-file-for-fake-audio-capture', fakeSpeech);
@@ -122,8 +124,13 @@ async function waitFor(fn, ms = 8000, step = 100) {
 }
 
 async function shot(win, name) {
-  const img = await win.webContents.capturePage();
-  fs.writeFileSync(path.join(OUT, name), img.toPNG());
+  // Pictures are for people to look at; a failure to take one never fails the test.
+  try {
+    const img = await win.webContents.capturePage();
+    fs.writeFileSync(path.join(OUT, name), img.toPNG());
+  } catch (e) {
+    console.log(`  note  could not save ${name}: ${e.message}`);
+  }
 }
 
 async function run() {

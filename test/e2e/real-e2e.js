@@ -23,6 +23,8 @@ if (!fs.existsSync(interview)) {
 
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-real-e2e-'));
 app.setPath('userData', userData);
+// GitHub's Linux machines have no GPU: window pictures fail with UnknownVizError unless drawn in software.
+if (process.env.CI) app.disableHardwareAcceleration();
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
 app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
 app.commandLine.appendSwitch('use-file-for-fake-audio-capture', `${interview}%noloop`);
@@ -84,7 +86,9 @@ async function run() {
   await waitFor(() => !setup.webContents.isLoading() && !popup.webContents.isLoading());
   await sleep(800);
   const js = (w, code, gesture = false) => w.webContents.executeJavaScript(code, gesture);
-  const shot = async (w, name) => fs.writeFileSync(path.join(OUT, name), (await w.webContents.capturePage()).toPNG());
+  const shot = async (w, name) => {
+    try { fs.writeFileSync(path.join(OUT, name), (await w.webContents.capturePage()).toPNG()); } catch (e) { console.log(`  note  could not save ${name}: ${e.message}`); }
+  };
   const answers = () => js(popup, 'JSON.parse(JSON.stringify(answers))');
 
   // Resume and documents
@@ -136,7 +140,7 @@ async function run() {
   await slide.loadFile(slideHtml);
   slide.show();
   await sleep(2000);
-  fs.writeFileSync(path.join(OUT, 'slide-window.png'), (await slide.webContents.capturePage()).toPNG());
+  await shot(slide, 'slide-window.png');
   let before = (await answers()).length;
   await js(popup, `document.querySelector('#askInput').value = ''; document.querySelector('#shotBtn').click()`);
   let a = await waitFor(async () => { const l = await answers(); return l.length > before && l[l.length - 1].done ? l[l.length - 1] : null; }, 60000);
