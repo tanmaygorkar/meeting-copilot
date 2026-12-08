@@ -6,9 +6,8 @@
 const EventEmitter = require('events');
 const crypto = require('crypto');
 const { pcm16ToWav } = require('./audio-utils');
-const { isLikelyQuestion, isNoise } = require('./questions');
+const { isLikelyQuestion, isNoise, extractQuestion } = require('./questions');
 const { buildPrompt, formatTime } = require('./prompts');
-const providers = require('./providers');
 
 const MAX_PARALLEL_AUTO = 2;
 const TRANSCRIPT_WINDOW = 8;
@@ -18,12 +17,12 @@ function newId() {
 }
 
 class Copilot extends EventEmitter {
-  constructor({ store, retrieval, fetchImpl = fetch, providerImpl = providers }) {
+  /** ai: the engine layer (ai.js) or a test double with transcribe(), chat() and complete(). */
+  constructor({ store, retrieval, ai }) {
     super();
     this.store = store;
     this.retrieval = retrieval;
-    this.fetchImpl = fetchImpl;
-    this.providers = providerImpl;
+    this.ai = ai;
     this.session = null;
     this.autoInFlight = 0;
     this.pendingAuto = false;
@@ -98,23 +97,24 @@ class Copilot extends EventEmitter {
   async handleUtterance({ source = 'meeting', pcm, sampleRate = 16000, startedAt = Date.now() }) {
     const s = this.session;
     if (!s) return;
-    const settings = this.store.getSettings({ withKeys: true });
+    const settings = this.store.getSettings();
     const glossary = this.retrieval.glossary();
-    const prompt = glossary.length ? 'Terms: ' + glossary.join(', ') + '.' : '';
+    const terms = glossary.length ? 'Terms: ' + glossary.slice(0, 30).join(', ') + '.' : '';
+    // The last thing said gives the speech model context, so sentences that were cut by a
+    // pause are recognised correctly ("Tell me about W..." / "...indows services").
+    const recent = s.transcript.slice(-2).map((e) => e.text).join(' ').slice(-400);
     let text;
     try {
-      text = await this.providers.transcribe(settings.stt, pcm16ToWav(pcm, sampleRate), {
-        prompt,
-        keyterms: glossary,
-        fetchImpl: this.fetchImpl,
+      text = await this.ai.transcribe(pcm16ToWav(pcm, sampleRate), {
+        prompt: [terms, recent].filter(Boolean).join(' '),
         signal: AbortSignal.timeout(20000)
       });
     } catch (e) {
-      this.emitEvent({ type: 'error', where: 'Speech to text', message: e.message });
+      this.emitEvent({ type: 'error', where: 'Hearing', message: e.message });
       return;
     }
     text = String(text || '').replace(/\s+/g, ' ').trim();
-    if (this.session !== s || isNoise(text, { prompt })) return;
+    if (this.session !== s || isNoise(text, { prompt: terms })) return;
 
     const entry = { id: newId(), source, text, ts: startedAt };
     // Requests can finish out of order, keep the transcript sorted by when speech started.
@@ -143,32 +143,61 @@ class Copilot extends EventEmitter {
     this.answer({ kind: 'forced' });
   }
 
-  ask(text, { origin = 'overlay' } = {}) {
+  ask(text, { origin = 'overlay', tag } = {}) {
     const q = String(text || '').trim();
     if (!q) return;
-    this.answer({ kind: 'typed', typedQuestion: q, origin });
+    this.answer({ kind: 'typed', typedQuestion: q, origin, tag });
+  }
+
+  /**
+   * "Keep only the question": removes earlier discussion from what was heard.
+   * Returns a quick local result at once; an AI clean-up follows as a 'trimmed' event.
+   */
+  trimQuestion(text) {
+    const source = String(text || this.bufferEntries().map((e) => e.text).join(' ')).trim();
+    const quick = extractQuestion(source);
+    if (!source) return { quick: '', id: null };
+    const id = newId();
+    this.ai.complete({
+      systemBlocks: [{ text: 'You clean up live speech to text from meetings and interviews.' }],
+      user: 'Transcript:\n' + source.slice(-1500) + '\n\n' +
+        'Return only the last question that was asked, as one short, clean question in English. ' +
+        'Drop earlier discussion, small talk and filler words. Fix obvious speech recognition mistakes. ' +
+        'If there is no question, turn the last request or topic into a short question. Output only the question, nothing else.',
+      maxTokens: 80,
+      signal: AbortSignal.timeout(8000)
+    }).then((refined) => {
+      const clean = String(refined || '').replace(/^["'\s]+|["'\s]+$/g, '').split('\n')[0].trim();
+      if (clean && clean.length < 300) this.emitEvent({ type: 'trimmed', id, text: clean });
+    }).catch(() => { /* the quick result stays */ });
+    return { quick, id };
   }
 
   screenshot({ image, thumb, note = '', origin = 'overlay' }) {
     this.answer({ kind: 'screenshot', typedQuestion: String(note || '').trim(), image, thumb, origin });
   }
 
-  async answer({ kind, typedQuestion = '', image = null, thumb = null, origin = 'overlay' }) {
+  async answer({ kind, typedQuestion = '', image = null, thumb = null, origin = 'overlay', tag }) {
     const s = origin === 'overlay' ? this.session : null;
-    const settings = this.store.getSettings({ withKeys: true });
+    const settings = this.store.getSettings();
     const transcript = s ? s.transcript.slice(-TRANSCRIPT_WINDOW) : [];
     const buffered = kind === 'forced' ? this.bufferEntries() : [];
     const focus = buffered.length ? buffered : transcript.slice(-2);
 
+    let heard = '';
     let question;
     if (kind === 'screenshot') question = typedQuestion || 'Screenshot';
     else if (kind === 'typed') question = typedQuestion;
-    else question = kind === 'forced' && buffered.length ? buffered.map((e) => e.text).join(' ') : (focus.length ? focus[focus.length - 1].text : '');
+    else {
+      heard = kind === 'forced' && buffered.length ? buffered.map((e) => e.text).join(' ') : (focus.length ? focus[focus.length - 1].text : '');
+      // Show just the question on the card, not the chat before it ("...okay then what is a pivot table?").
+      question = extractQuestion(heard) || heard;
+    }
     if (!question) return;
 
     if (kind === 'auto') {
-      if (!s || s.lastAnswered.has(question)) return;
-      s.lastAnswered.add(question);
+      if (!s || s.lastAnswered.has(heard)) return;
+      s.lastAnswered.add(heard);
     }
 
     // Questions are often split across two utterances ("about callbacks..." / "what's the retry limit?").
@@ -196,19 +225,18 @@ class Copilot extends EventEmitter {
     const start = () => {
       started = true;
       if (s) { s.bufferStart = s.transcript.length; this.emitBuffer(); }
-      this.emitEvent({ type: 'answer-start', id, question, kind, origin, mode: ctx.mode, thumb });
+      this.emitEvent({ type: 'answer-start', id, question, kind, tag, origin, mode: ctx.mode, thumb });
     };
     if (!mayDecline) start();
     if (kind === 'auto') this.autoInFlight++;
     this.emitEvent({ type: 'busy', delta: 1, origin });
 
     try {
-      for await (const delta of this.providers.streamChat(settings.llm, {
+      for await (const delta of this.ai.chat({
         systemBlocks,
         user,
         images: image ? [{ mediaType: 'image/jpeg', data: image }] : [],
         maxTokens: settings.answerLength === 'detailed' ? 800 : 450,
-        fetchImpl: this.fetchImpl,
         signal: controller.signal
       })) {
         buf += delta;
@@ -228,7 +256,8 @@ class Copilot extends EventEmitter {
         start();
         this.emitEvent({ type: 'answer-delta', id, delta: text, origin });
       }
-      this.emitEvent({ type: 'answer-end', id, text, origin });
+      const used = (this.ai.last && this.ai.last[image ? 'vision' : 'chat']) || null;
+      this.emitEvent({ type: 'answer-end', id, text, origin, engine: used ? `${used.label} ${used.model}` : '' });
       if (s && this.session === s) s.answers.push({ question, answer: text, ts: Date.now(), kind });
     } catch (e) {
       if (controller.signal.aborted && !started) return;

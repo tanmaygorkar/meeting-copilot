@@ -10,7 +10,7 @@ const { Store } = require('./store');
 const { Retrieval } = require('./retrieval');
 const { Copilot } = require('./copilot');
 const { ingestFile, SUPPORTED_EXTENSIONS } = require('./ingest');
-const providers = require('./providers');
+const { AI, ENGINES } = require('./ai');
 const { pcm16ToWav } = require('./audio-utils');
 
 const APP_NAME = 'Meeting Copilot';
@@ -31,6 +31,7 @@ if (!app.requestSingleInstanceLock()) app.quit();
 
 let store;
 let retrieval;
+let ai;
 let copilot;
 let setupWin = null;
 let overlayWin = null;
@@ -52,7 +53,8 @@ const HOTKEYS = [
   { accel: 'CommandOrControl+Alt+O', keys: `${KEY}+O`, label: 'Change transparency', run: () => cycleOpacity() },
   { accel: 'CommandOrControl+Alt+T', keys: `${KEY}+T`, label: 'Click-through on or off', run: () => toggleClickThrough() },
   { accel: 'CommandOrControl+Alt+PageUp', keys: `${KEY}+PageUp`, label: 'Previous answer', run: () => sendOverlay('overlay:nav', -1) },
-  { accel: 'CommandOrControl+Alt+PageDown', keys: `${KEY}+PageDown`, label: 'Next answer', run: () => sendOverlay('overlay:nav', 1) }
+  { accel: 'CommandOrControl+Alt+PageDown', keys: `${KEY}+PageDown`, label: 'Next answer', run: () => sendOverlay('overlay:nav', 1) },
+  { accel: 'CommandOrControl+Alt+Backspace', keys: `${KEY}+Backspace`, label: 'Keep only the question', run: () => sendOverlay('overlay:trim') }
 ];
 
 /* ---------------- windows ---------------- */
@@ -314,7 +316,7 @@ async function captureScreen({ fromHotkey }) {
     display = displays.find((d) => d.id !== popupDisplay.id) || display;
   }
   const px = { width: display.size.width * display.scaleFactor, height: display.size.height * display.scaleFactor };
-  const scale = Math.min(1, 1600 / px.width);
+  const scale = Math.min(1, 1920 / px.width); // big enough to read small text on a high resolution screen
   const sources = await desktopCapturer.getSources({
     types: ['screen'],
     thumbnailSize: { width: Math.round(px.width * scale), height: Math.round(px.height * scale) }
@@ -324,7 +326,7 @@ async function captureScreen({ fromHotkey }) {
     throw new Error(IS_MAC ? 'Allow Screen Recording for Meeting Copilot in System Settings' : 'Could not capture the screen');
   }
   return {
-    image: src.thumbnail.toJPEG(80).toString('base64'),
+    image: src.thumbnail.toJPEG(85).toString('base64'),
     thumb: 'data:image/jpeg;base64,' + src.thumbnail.resize({ width: 360 }).toJPEG(70).toString('base64')
   };
 }
@@ -384,7 +386,9 @@ function registerIpc() {
     keyLabel: KEY,
     supported: SUPPORTED_EXTENSIONS,
     resumeTypes: RESUME_EXTENSIONS,
-    presets: { stt: providers.STT_PRESETS, llm: providers.LLM_PRESETS },
+    engines: Object.fromEntries(Object.entries(ENGINES).map(([id, e]) => [id, {
+      label: e.label, chat: e.chat[0] || '', stt: e.stt[0] || '', hears: e.stt.length > 0
+    }])),
     hotkeys: HOTKEYS.map(({ keys, label }) => ({ keys, label })),
     notesDir: store.sessionsDir,
     version: app.getVersion()
@@ -437,42 +441,29 @@ function registerIpc() {
     return [...new Set(chunks.map((c) => c.heading))];
   });
 
-  ipcMain.handle('test:llm', async () => {
-    const t0 = Date.now();
+  ipcMain.handle('keys:add', (_e, key) => {
     try {
-      let text = '';
-      for await (const d of providers.streamChat(store.getSettings({ withKeys: true }).llm, {
-        systemBlocks: [{ text: 'You are a connection test. Reply with the single word OK.' }],
-        user: 'Reply with OK.',
-        maxTokens: 10,
-        fetchImpl,
-        signal: AbortSignal.timeout(20000)
-      })) text += d;
-      return { ok: true, text: text.trim(), ms: Date.now() - t0 };
+      const engine = store.setKey(key);
+      return { ok: true, engine, label: ENGINES[engine].label, settings: store.getSettings() };
     } catch (e) {
       return { ok: false, error: e.message };
     }
   });
-
-  ipcMain.handle('test:stt', async () => {
-    const t0 = Date.now();
-    try {
-      // One second of very quiet noise: enough to prove the key, model and URL work.
-      const pcm = new Int16Array(16000).map(() => Math.round((Math.random() - 0.5) * 40));
-      const text = await providers.transcribe(store.getSettings({ withKeys: true }).stt, pcm16ToWav(pcm), {
-        fetchImpl,
-        signal: AbortSignal.timeout(20000)
-      });
-      return { ok: true, text: text.trim(), ms: Date.now() - t0 };
-    } catch (e) {
-      return { ok: false, error: e.message };
-    }
+  ipcMain.handle('keys:remove', (_e, engine) => {
+    store.removeKey(engine);
+    return store.getSettings();
+  });
+  ipcMain.handle('ai:test', async () => {
+    // A short real phrase would be best; one second of quiet noise is enough to prove the key and model work.
+    const pcm = new Int16Array(16000).map(() => Math.round((Math.random() - 0.5) * 40));
+    return ai.testEngines({ wav: pcm16ToWav(pcm) });
   });
 
-  ipcMain.handle('copilot:ask', (_e, text, origin) => {
-    copilot.ask(text, { origin: origin || 'overlay' });
+  ipcMain.handle('copilot:ask', (_e, text, origin, tag) => {
+    copilot.ask(text, { origin: origin || 'overlay', tag });
     return true;
   });
+  ipcMain.handle('copilot:trim', (_e, text) => copilot.trimQuestion(text));
   ipcMain.handle('copilot:answerNow', () => copilot.answerNow());
   ipcMain.handle('copilot:clearBuffer', () => copilot.clearBuffer());
   ipcMain.handle('copilot:screenshot', (_e, note) => takeScreenshot({ note, fromHotkey: false }));
@@ -530,7 +521,8 @@ app.whenReady().then(() => {
   if (!IS_MAC) Menu.setApplicationMenu(null);
   store = new Store(path.join(app.getPath('userData'), 'data'), { safeStorage });
   retrieval = new Retrieval(store);
-  copilot = new Copilot({ store, retrieval, fetchImpl });
+  ai = new AI({ store, fetchImpl });
+  copilot = new Copilot({ store, retrieval, ai });
   copilot.on('event', (e) => {
     if (e.origin === 'setup') sendSetup('copilot:event', e);
     else sendOverlay('copilot:event', e);

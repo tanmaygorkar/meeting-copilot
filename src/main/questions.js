@@ -80,4 +80,54 @@ function isNoise(text, { prompt = '' } = {}) {
   return false;
 }
 
-module.exports = { isLikelyQuestion, isNoise };
+/* ---------------- keep only the latest question ---------------- */
+
+const CUES = [
+  'what', "what's", 'whats', 'why', 'how', "how's", 'when', 'where', 'which', 'who', 'whom', 'whose',
+  'can you', 'could you', 'would you', 'will you', 'do you', 'did you', 'have you', 'are you', 'is there',
+  'are there', 'tell me', 'tell us', 'explain', 'describe', 'walk me through', 'walk us through', 'define',
+  'give me', 'give an', 'share', 'difference between', 'is it', 'does it', 'should we', 'kya', 'kaise',
+  'kyun', 'kab', 'batao', 'samjhao'
+].map((c) => c.split(' '));
+
+const DISCOURSE = new Set([
+  'ok', 'okay', 'oky', 'okk', 'okey', 'alright', 'right', 'so', 'then', 'and', 'now', 'fine', 'good', 'great',
+  'next', 'cool', 'sure', 'hmm', 'um', 'uh', 'well', 'nice', 'perfect', 'achha', 'acha', 'theek', 'thik',
+  'understood', 'thanks', 'yes', 'yeah', 'no'
+]);
+const IMPERATIVE = new Set(['tell', 'explain', 'describe', 'walk', 'define', 'give', 'share', 'batao', 'samjhao']);
+
+const bare = (w) => String(w || '').toLowerCase().replace(/[^a-z0-9']/g, '');
+
+function cueAt(words, i) {
+  return CUES.some((c) => c.every((part, j) => bare(words[i + j]) === part));
+}
+
+/**
+ * "Have you worked on Tableau or Power BI? Okay. Then what is a pivot table?" -> "What is a pivot table?"
+ * Works with or without punctuation from the speech model.
+ */
+function extractQuestion(text) {
+  const t = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!t) return '';
+  const sentences = (t.match(/[^.?!]+[.?!]*/g) || [t]).map((x) => x.trim()).filter(Boolean);
+  let idx = sentences.length - 1;
+  for (let i = sentences.length - 1; i >= 0; i--) {
+    if (/\?\s*$/.test(sentences[i]) || cueAt(sentences[i].split(' '), 0)) { idx = i; break; }
+  }
+  const words = sentences[idx].split(' ');
+  // Start at the last question word that follows a filler like "okay", "then", "so", or a comma.
+  let start = 0;
+  for (let i = 1; i < words.length; i++) {
+    if (cueAt(words, i) && (DISCOURSE.has(bare(words[i - 1])) || /[,;:]$/.test(words[i - 1]))) start = i;
+  }
+  let q = words.slice(start).join(' ').replace(/^[,;:\s]+/, '').trim();
+  if (!q) return '';
+  q = q.charAt(0).toUpperCase() + q.slice(1);
+  const asks = /\?$/.test(q) || cueAt(q.split(' '), 0);
+  if (!asks) return q; // no question in it: keep the last sentence as it was said
+  const end = IMPERATIVE.has(bare(q.split(' ')[0])) ? '.' : '?';
+  return q.replace(/[.?!]*$/, end);
+}
+
+module.exports = { isLikelyQuestion, isNoise, extractQuestion };

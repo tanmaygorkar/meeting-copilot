@@ -6,13 +6,20 @@
  */
 const fs = require('fs');
 const path = require('path');
+const { detectEngine } = require('./ai');
+
+const ENGINE_IDS = ['openai', 'groq', 'gemini', 'anthropic'];
 
 const DEFAULT_SETTINGS = {
   userName: '',
   level: 'auto',
   answerLength: 'short',
-  stt: { provider: 'groq', model: '', baseUrl: '', apiVersion: '', language: 'en', apiKey: '' },
-  llm: { provider: 'anthropic', model: '', baseUrl: '', apiVersion: '', apiKey: '' },
+  // One key per AI service (stored encrypted). Engines and models are chosen automatically.
+  keys: { openai: '', groq: '', gemini: '', anthropic: '' },
+  engines: { stt: 'auto', answers: 'auto' },
+  models: { openai: '', openaiStt: '', groq: '', groqStt: '', gemini: '', geminiStt: '', anthropic: '' },
+  resolved: {},
+  language: 'en',
   audio: { system: true, mic: false, micDeviceId: '', sensitivity: 5 },
   answerMode: 'auto',
   contextMode: 'auto',
@@ -44,6 +51,24 @@ class Store {
     this.workspaceFile = path.join(dir, 'workspace.json');
     this._settings = deepMerge(DEFAULT_SETTINGS, this._read(this.settingsFile, {}));
     this._ws = { resume: null, docs: [], ...this._read(this.workspaceFile, {}) };
+    this._migrateOldKeys();
+  }
+
+  /** Version 1.0 stored one key for "speech to text" and one for "answers". Sort them by service. */
+  _migrateOldKeys() {
+    const s = this._settings;
+    let changed = false;
+    for (const old of ['stt', 'llm']) {
+      const stored = s[old] && s[old].apiKey;
+      if (!stored) continue;
+      const plain = this._decrypt(stored);
+      const engine = detectEngine(plain);
+      if (engine && !s.keys[engine]) s.keys[engine] = this._encrypt(plain);
+      if (old === 'stt' && s[old].language) s.language = s[old].language;
+      delete s[old];
+      changed = true;
+    }
+    if (changed) this._write(this.settingsFile, s);
   }
 
   _read(file, fallback) {
@@ -77,29 +102,44 @@ class Store {
 
   /* ---------- settings ---------- */
 
+  /** Keys are only returned when asked for (main process). The windows get keyStatus instead. */
   getSettings({ withKeys = false } = {}) {
     const s = JSON.parse(JSON.stringify(this._settings));
-    for (const k of ['stt', 'llm']) {
-      const stored = s[k].apiKey;
-      s[k].hasKey = Boolean(stored);
-      s[k].apiKey = withKeys ? this._decrypt(stored) : '';
+    s.keyStatus = {};
+    for (const id of ENGINE_IDS) {
+      s.keyStatus[id] = Boolean(s.keys[id]);
+      s.keys[id] = withKeys ? this._decrypt(s.keys[id]) : '';
     }
     return s;
   }
 
   saveSettings(patch = {}) {
     const p = JSON.parse(JSON.stringify(patch));
-    for (const k of ['stt', 'llm']) {
-      if (!p[k]) continue;
-      delete p[k].hasKey;
-      if (p[k].clearKey) p[k].apiKey = '';
-      else if (typeof p[k].apiKey === 'string' && p[k].apiKey.trim()) p[k].apiKey = this._encrypt(p[k].apiKey.trim());
-      else delete p[k].apiKey; // empty field means "keep the saved key"
-      delete p[k].clearKey;
-    }
+    delete p.keyStatus;
+    delete p.keys; // keys only change through setKey and removeKey
     this._settings = deepMerge(this._settings, p);
     this._write(this.settingsFile, this._settings);
     return this.getSettings();
+  }
+
+  /** Saves a key under the service it belongs to. Returns the service id. */
+  setKey(key, engine = detectEngine(key)) {
+    const k = String(key || '').trim();
+    if (!k) throw new Error('Paste a key first');
+    if (!engine || !ENGINE_IDS.includes(engine)) {
+      throw new Error('This does not look like an OpenAI (sk-), Groq (gsk_), Gemini (AIza or AQ.) or Claude (sk-ant-) key');
+    }
+    this._settings.keys[engine] = this._encrypt(k);
+    // a new key may unlock different models
+    for (const r of Object.keys(this._settings.resolved || {})) if (r.startsWith(engine + ':')) delete this._settings.resolved[r];
+    this._write(this.settingsFile, this._settings);
+    return engine;
+  }
+
+  removeKey(engine) {
+    if (!ENGINE_IDS.includes(engine)) return;
+    this._settings.keys[engine] = '';
+    this._write(this.settingsFile, this._settings);
   }
 
   /* ---------- resume and documents ---------- */

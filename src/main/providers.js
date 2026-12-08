@@ -1,41 +1,32 @@
 'use strict';
 /**
- * Speech to text and answer model adapters.
- * Every call takes a fetch implementation so the app can use Electron's net.fetch
- * (which follows the Windows proxy and corporate certificates) and tests can use Node fetch.
+ * Low level adapters for each AI service. They report failures as ApiError with a kind
+ * (auth, model, vision, quota, server, network, bad_request) so the engine layer (ai.js)
+ * can decide whether to try another model or another service.
+ * Every call takes a fetch implementation: Electron's net.fetch in the app (uses the
+ * system proxy and certificates), Node fetch in tests.
  */
 const { buildMultipart } = require('./audio-utils');
 const { parseSSE } = require('./sse');
 
-const STT_PRESETS = {
-  groq: { label: 'Groq (Whisper, fastest)', baseUrl: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo' },
-  openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-transcribe' },
-  deepgram: { label: 'Deepgram', baseUrl: 'https://api.deepgram.com/v1', model: 'nova-3' },
-  azure: { label: 'Azure OpenAI', baseUrl: '', model: '' },
-  custom: { label: 'Other OpenAI-compatible', baseUrl: '', model: '' }
-};
-
-const LLM_PRESETS = {
-  anthropic: { label: 'Anthropic Claude', baseUrl: 'https://api.anthropic.com/v1', model: 'claude-haiku-5-5' },
-  openai: { label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', model: '' },
-  groq: { label: 'Groq', baseUrl: 'https://api.groq.com/openai/v1', model: '' },
-  gemini: { label: 'Google Gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: '' },
-  azure: { label: 'Azure OpenAI', baseUrl: '', model: '' },
-  custom: { label: 'Other OpenAI-compatible', baseUrl: '', model: '' }
-};
-
-function trimSlash(u) {
-  return String(u || '').trim().replace(/\/+$/, '');
+class ApiError extends Error {
+  constructor(message, { status = 0, kind = 'bad_request' } = {}) {
+    super(message);
+    this.status = status;
+    this.kind = kind;
+  }
 }
 
-function resolve(cfg, presets) {
-  const p = presets[cfg.provider] || {};
-  return {
-    ...cfg,
-    baseUrl: trimSlash(cfg.baseUrl || p.baseUrl),
-    model: String(cfg.model || p.model || '').trim(),
-    apiVersion: cfg.apiVersion || '2024-10-21'
-  };
+function classify(status, detail) {
+  const d = String(detail || '');
+  if (status === 401 || status === 403) return 'auth';
+  if (status === 429) return /quota|billing|credit|insufficient/i.test(d) ? 'quota' : 'rate';
+  if (status === 404) return 'model';
+  if (status >= 500) return 'server';
+  if (/image|vision|multimodal|image_url/i.test(d) && /support|valid|allowed/i.test(d)) return 'vision';
+  if (/model/i.test(d) && /not found|does not exist|not supported|decommission|deprecat|invalid|unknown|not available|no access|does not support/i.test(d)) return 'model';
+  if (/api key|apikey|api_key|permission|unauthori/i.test(d)) return 'auth';
+  return 'bad_request';
 }
 
 async function failFrom(res, label) {
@@ -43,142 +34,62 @@ async function failFrom(res, label) {
   try {
     const text = await res.text();
     try {
-      const j = JSON.parse(text);
-      detail = (j.error && (j.error.message || j.error)) || j.err_msg || j.message || text;
+      let j = JSON.parse(text);
+      if (Array.isArray(j)) j = j[0]; // Gemini sometimes wraps errors in an array
+      detail = (j && j.error && (j.error.message || j.error.status)) || (j && j.message) || text;
     } catch (_) {
       detail = text;
     }
   } catch (_) { /* ignore */ }
-  const hint = res.status === 401 || res.status === 403 ? ' (check the API key)'
-    : res.status === 404 ? ' (check the model, deployment or URL)'
-      : /image|vision|multimodal/i.test(String(detail)) ? ' (this model cannot read screenshots, pick a vision model)' : '';
-  return new Error(`${label} error ${res.status}${hint}: ${String(detail).slice(0, 240)}`);
+  const kind = classify(res.status, detail);
+  return new ApiError(`${label} ${res.status}: ${String(typeof detail === 'string' ? detail : JSON.stringify(detail)).slice(0, 200)}`, { status: res.status, kind });
 }
 
-function requireFields(c, label) {
-  if (!c.apiKey) throw new Error(`${label}: add an API key in Settings`);
-  if (!c.baseUrl) throw new Error(`${label}: add the endpoint URL in Settings`);
-  if (!c.model) throw new Error(`${label}: add the model ${c.provider === 'azure' ? 'deployment name' : 'name'} in Settings`);
-}
-
-/* ---------------- Speech to text ---------------- */
-
-async function transcribe(cfg, wav, { prompt = '', keyterms = [], fetchImpl = fetch, signal } = {}) {
-  const c = resolve(cfg, STT_PRESETS);
-  requireFields(c, 'Speech to text');
-
-  if (c.provider === 'deepgram') {
-    const u = new URL(c.baseUrl + '/listen');
-    u.searchParams.set('model', c.model);
-    u.searchParams.set('smart_format', 'true');
-    u.searchParams.set('punctuate', 'true');
-    if (c.language) u.searchParams.set('language', c.language);
-    if (/^nova-3/.test(c.model)) for (const k of keyterms.slice(0, 20)) u.searchParams.append('keyterm', k);
-    const res = await fetchImpl(u.toString(), {
-      method: 'POST',
-      headers: { Authorization: `Token ${c.apiKey}`, 'Content-Type': 'audio/wav' },
-      body: wav,
-      signal
-    });
-    if (!res.ok) throw await failFrom(res, 'Deepgram');
-    const j = await res.json();
-    return (j.results && j.results.channels && j.results.channels[0].alternatives[0].transcript) || '';
+async function send(fetchImpl, url, init, label) {
+  let res;
+  try {
+    res = await fetchImpl(url, init);
+  } catch (e) {
+    if (init.signal && init.signal.aborted) throw e;
+    throw new ApiError(`${label}: could not connect (${e.message})`, { kind: 'network' });
   }
+  if (!res.ok) throw await failFrom(res, label);
+  return res;
+}
 
-  const isAzure = c.provider === 'azure';
-  const azureV1 = isAzure && /\/openai\/v1$/.test(c.baseUrl);
-  const url = isAzure && !azureV1
-    ? `${c.baseUrl}/openai/deployments/${encodeURIComponent(c.model)}/audio/transcriptions?api-version=${c.apiVersion}`
-    : `${c.baseUrl}/audio/transcriptions`;
+/* ---------------- OpenAI compatible (OpenAI, Groq) ---------------- */
+
+async function openaiTranscribe({ baseUrl, apiKey, model, language = '', prompt = '', wav, fetchImpl = fetch, signal, label = 'Speech to text' }) {
   const { body, contentType } = buildMultipart(
     {
-      model: c.model,
+      model,
       response_format: 'json',
-      language: c.language || '',
-      prompt: prompt ? prompt.slice(0, 700) : '',
+      language: language || '',
+      prompt: prompt ? prompt.slice(-800) : '',
       temperature: '0'
     },
     { name: 'audio.wav', type: 'audio/wav', data: wav }
   );
-  const headers = { 'Content-Type': contentType };
-  if (isAzure) headers['api-key'] = c.apiKey;
-  else headers.Authorization = `Bearer ${c.apiKey}`;
-  const res = await fetchImpl(url, { method: 'POST', headers, body, signal });
-  if (!res.ok) throw await failFrom(res, 'Speech to text');
+  const res = await send(fetchImpl, `${baseUrl}/audio/transcriptions`, {
+    method: 'POST',
+    headers: { 'Content-Type': contentType, Authorization: `Bearer ${apiKey}` },
+    body,
+    signal
+  }, label);
   const j = await res.json();
-  return j.text || '';
+  return String(j.text || '');
 }
 
-/* ---------------- Answer model (streaming) ---------------- */
-
-/**
- * systemBlocks: [{ text, cache }]  (cache marks the end of the reusable prefix)
- * images: [{ mediaType: 'image/jpeg', data: <base64> }] for screenshot questions (needs a vision model)
- * Yields text deltas.
- */
-async function* streamChat(cfg, { systemBlocks, user, images = [], maxTokens = 400, fetchImpl = fetch, signal }) {
-  const c = resolve(cfg, LLM_PRESETS);
-  requireFields(c, 'Answer model');
-  const blocks = systemBlocks.filter((b) => b && b.text && b.text.trim());
-
-  if (c.provider === 'anthropic') {
-    const res = await fetchImpl(`${c.baseUrl}/messages`, {
-      method: 'POST',
-      headers: {
-        'x-api-key': c.apiKey,
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json'
-      },
-      body: JSON.stringify({
-        model: c.model,
-        max_tokens: maxTokens,
-        stream: true,
-        system: blocks.map((b) => ({
-          type: 'text',
-          text: b.text,
-          ...(b.cache ? { cache_control: { type: 'ephemeral' } } : {})
-        })),
-        messages: [{
-          role: 'user',
-          content: images.length
-            ? [
-              ...images.map((im) => ({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } })),
-              { type: 'text', text: user }
-            ]
-            : user
-        }]
-      }),
-      signal
-    });
-    if (!res.ok) throw await failFrom(res, 'Claude');
-    for await (const ev of parseSSE(res.body)) {
-      let j;
-      try { j = JSON.parse(ev.data); } catch (_) { continue; }
-      if (j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta') yield j.delta.text;
-      else if (j.type === 'error') throw new Error('Claude error: ' + ((j.error && j.error.message) || 'stream failed'));
-      else if (j.type === 'message_stop') break;
-    }
-    return;
-  }
-
-  // OpenAI-compatible (OpenAI, Groq, Gemini, OpenRouter, local) and Azure OpenAI
-  const isAzure = c.provider === 'azure';
-  const azureV1 = isAzure && /\/openai\/v1$/.test(c.baseUrl);
-  const url = isAzure && !azureV1
-    ? `${c.baseUrl}/openai/deployments/${encodeURIComponent(c.model)}/chat/completions?api-version=${c.apiVersion}`
-    : `${c.baseUrl}/chat/completions`;
-  const headers = { 'Content-Type': 'application/json' };
-  if (isAzure) headers['api-key'] = c.apiKey;
-  else headers.Authorization = `Bearer ${c.apiKey}`;
-  // No max_tokens or temperature on purpose: newer reasoning models reject them. The prompt keeps answers short.
-  const res = await fetchImpl(url, {
+async function* openaiChat({ baseUrl, apiKey, model, system, user, images = [], fetchImpl = fetch, signal, label = 'Answer' }) {
+  // No max_tokens or temperature: some newer models reject them. The prompt keeps answers short.
+  const res = await send(fetchImpl, `${baseUrl}/chat/completions`, {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
     body: JSON.stringify({
-      model: c.model,
+      model,
       stream: true,
       messages: [
-        { role: 'system', content: blocks.map((b) => b.text).join('\n\n') },
+        { role: 'system', content: system },
         {
           role: 'user',
           content: images.length
@@ -191,16 +102,134 @@ async function* streamChat(cfg, { systemBlocks, user, images = [], maxTokens = 4
       ]
     }),
     signal
-  });
-  if (!res.ok) throw await failFrom(res, 'Answer model');
+  }, label);
   for await (const ev of parseSSE(res.body)) {
     if (ev.data === '[DONE]') break;
     let j;
     try { j = JSON.parse(ev.data); } catch (_) { continue; }
-    if (j.error) throw new Error('Answer model error: ' + (j.error.message || JSON.stringify(j.error)));
+    if (j.error) throw new ApiError(`${label}: ${j.error.message || JSON.stringify(j.error)}`, { kind: classify(0, j.error.message) });
     const delta = j.choices && j.choices[0] && j.choices[0].delta && j.choices[0].delta.content;
     if (delta) yield delta;
   }
 }
 
-module.exports = { transcribe, streamChat, STT_PRESETS, LLM_PRESETS, resolve };
+async function openaiListModels({ baseUrl, apiKey, fetchImpl = fetch }) {
+  const res = await send(fetchImpl, `${baseUrl}/models`, { headers: { Authorization: `Bearer ${apiKey}` } }, 'List models');
+  const j = await res.json();
+  return (j.data || []).map((m) => m.id);
+}
+
+/* ---------------- Anthropic Claude ---------------- */
+
+async function* anthropicChat({ apiKey, model, systemBlocks, user, images = [], maxTokens = 500, fetchImpl = fetch, signal, label = 'Claude' }) {
+  const res = await send(fetchImpl, 'https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': apiKey, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      stream: true,
+      system: systemBlocks.map((b) => ({ type: 'text', text: b.text, ...(b.cache ? { cache_control: { type: 'ephemeral' } } : {}) })),
+      messages: [{
+        role: 'user',
+        content: images.length
+          ? [...images.map((im) => ({ type: 'image', source: { type: 'base64', media_type: im.mediaType, data: im.data } })), { type: 'text', text: user }]
+          : user
+      }]
+    }),
+    signal
+  }, label);
+  for await (const ev of parseSSE(res.body)) {
+    let j;
+    try { j = JSON.parse(ev.data); } catch (_) { continue; }
+    if (j.type === 'content_block_delta' && j.delta && j.delta.type === 'text_delta') yield j.delta.text;
+    else if (j.type === 'error') throw new ApiError(`${label}: ${(j.error && j.error.message) || 'stream failed'}`, { kind: 'server' });
+    else if (j.type === 'message_stop') break;
+  }
+}
+
+/* ---------------- Google Gemini ----------------
+ * Two kinds of keys exist: Google AI Studio keys ("AIza...") use generativelanguage.googleapis.com,
+ * Vertex AI express keys ("AQ....") use aiplatform.googleapis.com. Both take the same request body. */
+
+function geminiUrl(endpoint, model, apiKey, stream) {
+  const method = stream ? 'streamGenerateContent?alt=sse' : 'generateContent';
+  const sep = stream ? '&' : '?';
+  if (endpoint === 'vertex') {
+    return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(model)}:${method}${sep}key=${encodeURIComponent(apiKey)}`;
+  }
+  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:${method}`;
+}
+
+function geminiHeaders(endpoint, apiKey) {
+  const h = { 'Content-Type': 'application/json' };
+  if (endpoint !== 'vertex') h['x-goog-api-key'] = apiKey;
+  return h;
+}
+
+function geminiBody({ model, system, parts, maxTokens }) {
+  const generationConfig = { maxOutputTokens: maxTokens || 800 };
+  // Flash models think before answering by default; switch that off for live answers.
+  if (/flash/i.test(model) && !/2\.0|1\.5/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  return {
+    ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
+    contents: [{ role: 'user', parts }],
+    generationConfig
+  };
+}
+
+function geminiText(j) {
+  const parts = (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts) || [];
+  return parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('');
+}
+
+async function* geminiChat({ endpoint, apiKey, model, system, user, images = [], maxTokens = 800, fetchImpl = fetch, signal, label = 'Gemini' }) {
+  const parts = [{ text: user }, ...images.map((im) => ({ inlineData: { mimeType: im.mediaType, data: im.data } }))];
+  const res = await send(fetchImpl, geminiUrl(endpoint, model, apiKey, true), {
+    method: 'POST',
+    headers: geminiHeaders(endpoint, apiKey),
+    body: JSON.stringify(geminiBody({ model, system, parts, maxTokens })),
+    signal
+  }, label);
+  for await (const ev of parseSSE(res.body)) {
+    let j;
+    try { j = JSON.parse(ev.data); } catch (_) { continue; }
+    if (j.error) throw new ApiError(`${label}: ${j.error.message}`, { kind: classify(j.error.code || 0, j.error.message) });
+    const t = geminiText(j);
+    if (t) yield t;
+  }
+}
+
+async function geminiTranscribe({ endpoint, apiKey, model, wav, language = 'en', prompt = '', fetchImpl = fetch, signal, label = 'Gemini speech' }) {
+  const instruction = `Transcribe the speech in this audio exactly, in ${({ en: 'English', hi: 'Hindi' })[language || 'en'] || language}. ` +
+    'Output only the spoken words with normal punctuation. If nobody speaks, output nothing.' +
+    (prompt ? ` Words that may appear: ${prompt.slice(0, 400)}` : '');
+  const res = await send(fetchImpl, geminiUrl(endpoint, model, apiKey, false), {
+    method: 'POST',
+    headers: geminiHeaders(endpoint, apiKey),
+    body: JSON.stringify(geminiBody({ model, parts: [{ text: instruction }, { inlineData: { mimeType: 'audio/wav', data: Buffer.from(wav).toString('base64') } }], maxTokens: 400 })),
+    signal
+  }, label);
+  return geminiText(await res.json()).trim();
+}
+
+async function geminiListModels({ endpoint, apiKey, fetchImpl = fetch }) {
+  const url = endpoint === 'vertex'
+    ? `https://aiplatform.googleapis.com/v1/publishers/google/models?key=${encodeURIComponent(apiKey)}`
+    : 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200';
+  const res = await send(fetchImpl, url, { headers: geminiHeaders(endpoint, apiKey) }, 'List models');
+  const j = await res.json();
+  return (j.models || j.publisherModels || []).map((m) => String(m.name || '').split('/').pop());
+}
+
+module.exports = {
+  ApiError,
+  classify,
+  openaiTranscribe,
+  openaiChat,
+  openaiListModels,
+  anthropicChat,
+  geminiChat,
+  geminiTranscribe,
+  geminiListModels
+};
