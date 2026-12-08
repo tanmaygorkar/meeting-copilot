@@ -11,6 +11,8 @@ let busy = 0;
 let status = { audio: {} };
 let toastTimer = null;
 let liveEdited = false;
+const earlyTrim = {};
+let trimState = null; // set after the backspace button keeps only the question
 
 function el(tag, cls, text) {
   const n = document.createElement(tag);
@@ -59,18 +61,39 @@ function renderHeader() {
 function sendLive() {
   const v = $('#liveInput').value.trim();
   if (liveEdited && v) {
-    api.ask(v, 'overlay');
+    api.ask(v, 'overlay', 'Heard');
     api.clearBuffer();
+    $('#liveInput').value = '';
   } else {
     api.answerNow();
   }
   liveEdited = false;
+  trimState = null;
 }
 
 function clearLive() {
   api.clearBuffer();
   $('#liveInput').value = '';
   liveEdited = false;
+  trimState = null;
+}
+
+/**
+ * Backspace button: the first press keeps only the latest question (earlier discussion is removed),
+ * a second press clears everything.
+ */
+async function trimLive() {
+  const input = $('#liveInput');
+  const v = input.value.trim();
+  if (!v || (trimState && input.value === trimState.shown)) { clearLive(); return; }
+  const r = await api.trim(v);
+  if (!r || !r.quick) { clearLive(); return; }
+  const early = earlyTrim[r.id];
+  input.value = early || r.quick;
+  liveEdited = true;
+  trimState = { id: r.id, shown: input.value };
+  for (const k of Object.keys(earlyTrim)) delete earlyTrim[k];
+  toast('Kept only the question. Press send to answer, or the button again to clear.', 'info', 2500);
 }
 
 /* ---------------- answers ---------------- */
@@ -99,7 +122,7 @@ function render() {
   $('#nextBtn').disabled = current >= answers.length - 1;
   if (!has) return;
   const a = answers[current];
-  $('#qTag').textContent = KIND_TAG[a.kind] || 'Q';
+  $('#qTag').textContent = a.tag || KIND_TAG[a.kind] || 'Q';
   $('#qText').textContent = a.question;
   const thumb = $('#qThumb');
   thumb.classList.toggle('hidden', !a.thumb);
@@ -112,6 +135,7 @@ function render() {
     body.textContent = a.text;
   }
   if (a.error) body.append(el('div', 'err', a.error));
+  if (a.done && a.engine) body.append(el('div', 'engine', a.engine));
 }
 
 function go(delta) {
@@ -126,6 +150,17 @@ function onEvent(e) {
     case 'buffer':
       if (!liveEdited) $('#liveInput').value = e.text;
       break;
+    case 'trimmed': {
+      // The AI clean-up of "keep only the question" arrived; use it if nothing was typed meanwhile.
+      const input = $('#liveInput');
+      if (trimState && trimState.id === e.id && input.value === trimState.shown) {
+        input.value = e.text;
+        trimState.shown = e.text;
+      } else if (!trimState || trimState.id !== e.id) {
+        earlyTrim[e.id] = e.text; // arrived before the quick result was shown
+      }
+      break;
+    }
     case 'vad':
       speaking[e.source] = e.speaking;
       renderHeader();
@@ -135,7 +170,7 @@ function onEvent(e) {
       renderHeader();
       break;
     case 'answer-start':
-      answers.push({ id: e.id, question: e.question, kind: e.kind, thumb: e.thumb, text: '', done: false });
+      answers.push({ id: e.id, question: e.question, kind: e.kind, tag: e.tag, thumb: e.thumb, text: '', done: false });
       while (answers.length > MAX_ANSWERS) answers.shift();
       current = answers.length - 1;
       render();
@@ -151,7 +186,7 @@ function onEvent(e) {
     case 'answer-end': {
       const i = answers.findIndex((a) => a.id === e.id);
       if (i < 0) break;
-      Object.assign(answers[i], { text: e.text || answers[i].text, done: true, error: e.error });
+      Object.assign(answers[i], { text: e.text || answers[i].text, done: true, error: e.error, engine: e.engine });
       if (i === current) render();
       break;
     }
@@ -171,6 +206,7 @@ function renderFeatures(hotkeys) {
   const rows = [
     ['Listening', 'Hears the meeting and answers questions on its own. The green headphones button pauses it.', keyFor('pause')],
     ['Answer now', 'Answers what is in the top bar right away. You can edit the text first.', keyFor('answer')],
+    ['Keep only the question', 'The backspace button removes earlier discussion and keeps the latest question. Press it again to clear.', keyFor('keep')],
     ['Screenshot', 'Captures your screen and answers what is on it. Type in the box first to say what you need.', keyFor('screenshot')],
     ['Type', 'Ask anything yourself in the second box.', keyFor('type')],
     ['Answers', 'Arrows move between earlier answers.', `${keyFor('previous')} / PageDown`.replace(/^ \/ PageDown$/, '')],
@@ -211,8 +247,8 @@ $('#shotBtn').addEventListener('click', () => {
 });
 
 $('#liveSend').addEventListener('click', sendLive);
-$('#liveClear').addEventListener('click', clearLive);
-$('#liveInput').addEventListener('input', (e) => { liveEdited = e.target.value.trim().length > 0; });
+$('#liveClear').addEventListener('click', trimLive);
+$('#liveInput').addEventListener('input', (e) => { liveEdited = e.target.value.trim().length > 0; trimState = null; });
 $('#liveInput').addEventListener('keydown', (e) => {
   if (e.key === 'Enter') sendLive();
   if (e.key === 'Escape') e.target.blur();
@@ -238,6 +274,7 @@ api.on('overlay:status', (s) => {
   if (s.message) toast(s.message, 'info', 3500);
 });
 api.on('overlay:nav', (d) => go(d));
+api.on('overlay:trim', () => trimLive());
 api.on('overlay:focusAsk', () => $('#askInput').focus());
 api.on('overlay:collapsed', (collapsed) => {
   $('#full').classList.toggle('hidden', collapsed);

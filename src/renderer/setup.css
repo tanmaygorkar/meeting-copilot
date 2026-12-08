@@ -97,7 +97,7 @@ main { flex: 1; min-height: 0; overflow: hidden; }
 .card .card-head h3 { margin: 0 0 2px; }
 .card-head .hint { margin: 0; }
 .step { width: 26px; height: 26px; border-radius: 50%; flex-shrink: 0; display: grid; place-items: center; background: var(--brand-soft); color: var(--brand-2); font-weight: 700; font-size: 13px; }
-.new-project input, .title-input, .field input, .field select, .ask-row input {
+.new-project input, .title-input, .field input, .field select, .ask-row input, .key-add input {
   width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff;
 }
 input:focus, select:focus { outline: 2px solid var(--brand-soft); border-color: var(--brand); }
@@ -158,3 +158,16 @@ input[type=range] { padding: 0; border: 0; }
 .keys { border-collapse: collapse; margin-top: 8px; }
 .keys td { padding: 5px 14px 5px 0; }
 kbd { font: 12px ui-monospace, Consolas, monospace; background: var(--bg); border: 1px solid var(--line); border-bottom-width: 2px; padding: 2px 6px; border-radius: 5px; }
+
+/* AI keys */
+.key-add { margin: 10px 0 4px; }
+.key-add input { flex: 1; }
+table.engines { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+table.engines th { text-align: left; font-weight: 600; color: var(--muted); padding: 6px 8px; border-bottom: 1px solid var(--line); }
+table.engines td { padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+table.engines td.ok, .test-cell.ok { color: var(--ok); }
+.test-cell.bad { color: var(--bad); }
+.test-cell { max-width: 320px; word-break: break-word; }
+details.advanced { margin-top: 12px; }
+details.advanced summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+details.advanced[open] summary { margin-bottom: 8px; }

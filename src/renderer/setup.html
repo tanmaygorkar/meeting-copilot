@@ -148,37 +148,63 @@
         </div>
 
         <div class="card">
-          <h3>Speech to text <span class="pill">hears the meeting</span></h3>
-          <div class="grid2">
-            <label class="field"><span>Provider</span><select name="stt.provider" data-presets="stt"></select></label>
-            <label class="field"><span>API key</span><input name="stt.apiKey" type="password" autocomplete="off" /></label>
-            <label class="field"><span data-label="stt.model">Model</span><input name="stt.model" /></label>
-            <label class="field"><span>Language</span><input name="stt.language" placeholder="en (blank for auto detect)" /></label>
-            <label class="field wide"><span>Endpoint URL</span><input name="stt.baseUrl" /></label>
-            <label class="field azure-only" data-for="stt"><span>Azure API version</span><input name="stt.apiVersion" placeholder="2024-10-21" /></label>
+          <h3>AI keys <span class="pill">paste once, the app does the rest</span></h3>
+          <p class="muted">Paste any API key below. The app works out which service it belongs to, picks the right models by itself, and switches to another key automatically if one service fails.</p>
+          <div class="row-gap key-add">
+            <input id="newKey" type="password" autocomplete="off" placeholder="Paste an OpenAI, Groq, Gemini or Claude key" />
+            <button type="button" class="btn small" id="addKey">Add key</button>
           </div>
+          <span class="test-result" id="addKeyResult"></span>
+          <table class="engines" id="engineTable"></table>
           <div class="test-row">
-            <button type="button" class="btn small" id="testStt">Test connection</button>
-            <span class="test-result" id="testSttResult"></span>
-            <button type="button" class="btn ghost small" data-clear="stt">Remove saved key</button>
+            <button type="button" class="btn small" id="testAll">Test all engines</button>
+            <span class="test-result" id="testAllResult"></span>
           </div>
         </div>
 
         <div class="card">
-          <h3>Answers <span class="pill">writes the replies</span></h3>
+          <h3>AI engines</h3>
           <div class="grid2">
-            <label class="field"><span>Provider</span><select name="llm.provider" data-presets="llm"></select></label>
-            <label class="field"><span>API key</span><input name="llm.apiKey" type="password" autocomplete="off" /></label>
-            <label class="field"><span data-label="llm.model">Model</span><input name="llm.model" /></label>
-            <label class="field azure-only" data-for="llm"><span>Azure API version</span><input name="llm.apiVersion" placeholder="2024-10-21" /></label>
-            <label class="field wide"><span>Endpoint URL</span><input name="llm.baseUrl" /></label>
+            <label class="field">
+              <span>Hearing the meeting</span>
+              <select name="engines.stt">
+                <option value="auto">Automatic (best available)</option>
+                <option value="openai">OpenAI</option>
+                <option value="groq">Groq</option>
+                <option value="gemini">Google Gemini</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>Writing answers and reading screenshots</span>
+              <select name="engines.answers">
+                <option value="auto">Automatic (best available)</option>
+                <option value="openai">OpenAI</option>
+                <option value="gemini">Google Gemini</option>
+                <option value="anthropic">Anthropic Claude</option>
+                <option value="groq">Groq</option>
+              </select>
+            </label>
+            <label class="field"><span>Meeting language</span>
+              <select name="language">
+                <option value="en">English (also handles Indian English)</option>
+                <option value="hi">Hindi</option>
+                <option value="">Detect automatically</option>
+              </select>
+            </label>
           </div>
-          <small class="block">For the screenshot button, pick a model that can read images (Claude models can).</small>
-          <div class="test-row">
-            <button type="button" class="btn small" id="testLlm">Test connection</button>
-            <span class="test-result" id="testLlmResult"></span>
-            <button type="button" class="btn ghost small" data-clear="llm">Remove saved key</button>
-          </div>
+          <details class="advanced">
+            <summary>Advanced: choose exact models</summary>
+            <small class="block">Leave these empty. The app already picks models that work. Only fill one in if you want a specific model.</small>
+            <div class="grid2">
+              <label class="field"><span>OpenAI answers model</span><input name="models.openai" placeholder="automatic" /></label>
+              <label class="field"><span>OpenAI hearing model</span><input name="models.openaiStt" placeholder="automatic" /></label>
+              <label class="field"><span>Groq answers model</span><input name="models.groq" placeholder="automatic" /></label>
+              <label class="field"><span>Groq hearing model</span><input name="models.groqStt" placeholder="automatic" /></label>
+              <label class="field"><span>Gemini answers model</span><input name="models.gemini" placeholder="automatic" /></label>
+              <label class="field"><span>Gemini hearing model</span><input name="models.geminiStt" placeholder="automatic" /></label>
+              <label class="field"><span>Claude answers model</span><input name="models.anthropic" placeholder="automatic" /></label>
+            </div>
+          </details>
         </div>
 
         <div class="card">
@@ -242,7 +268,7 @@
         <div class="card">
           <h3>Before your first meeting</h3>
           <ol>
-            <li>In <b>Settings</b>, add a speech to text key (Groq is the fastest and cheapest) and an answers key (your Claude key works). Press <b>Test connection</b> on both.</li>
+            <li>In <b>Settings</b>, paste your AI keys (OpenAI, Groq, Gemini or Claude, any of them). The app picks everything else. Press <b>Test all engines</b> once.</li>
             <li>On the <b>Meeting</b> tab, add your resume and pick your level, then add any documents the meeting may cover.</li>
             <li>Ask a test question at the bottom of the Meeting tab.</li>
             <li>Check the popup is hidden from screen sharing: start a meeting, share your entire screen in a Teams test call (or take a screenshot with Snipping Tool) and make sure the popup does not appear.</li>
@@ -251,7 +277,7 @@
         <div class="card">
           <h3>The popup</h3>
           <ul>
-            <li><b>Top bar</b> shows what was heard since the last answer. Press the blue send button to answer it now, or edit the text first. The clear button empties it.</li>
+            <li><b>Top bar</b> shows what was heard since the last answer. Press the blue send button to answer it now, or edit the text first. The backspace button keeps only the actual question and drops the small talk before it. Press it again to clear the bar.</li>
             <li><b>Camera</b> takes a screenshot of your screen and answers what is on it. Type in the second box first to say what you need, for example "explain this diagram".</li>
             <li><b>Second box</b> is for typing any question yourself. The arrows move between earlier answers.</li>
             <li><b>Eye</b> collapses the popup into a small floating button. Click the button to bring it back.</li>
@@ -264,7 +290,7 @@
             <li>Keep the popup on a second monitor, or share a single window instead of your entire screen, for extra safety.</li>
             <li>Wear headphones if you turn on the microphone, otherwise remote voices are heard twice.</li>
             <li>When a question is about your experience and the resume does not cover it, the answer says so instead of making something up.</li>
-            <li>Meeting audio is sent to the speech to text provider you choose. Make sure that is fine with your company and the people in the meeting.</li>
+            <li>Meeting audio is sent to the AI service that does the hearing. Make sure that is fine with your company and the people in the meeting.</li>
           </ul>
         </div>
       </div>

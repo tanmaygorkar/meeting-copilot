@@ -6,8 +6,13 @@ const TARGET_RATE = 16000;
 const FRAME = 320; // 20 ms at 16 kHz
 const PREROLL_FRAMES = 15; // keep 300 ms before speech starts
 const START_FRAMES = 5; // 100 ms of voice to start an utterance
-const END_SILENCE_FRAMES = 40; // 800 ms of silence ends it
-const MAX_FRAMES = 1250; // 25 s hard cut for people who never pause
+// Pause needed to end an utterance. Short ones wait 1 s so a question is not cut while the
+// speaker thinks; the longer someone talks, the shorter the pause that ends it, so a question
+// at the end of a long monologue is still answered quickly.
+const END_SILENCE_FRAMES = 50; // 1 s for the first 10 s of speech
+const END_SILENCE_LONG = 30; // 0.6 s after 10 s
+const END_SILENCE_VERY_LONG = 18; // 0.36 s after 20 s
+const MAX_FRAMES = 1500; // 30 s hard cut for people who never pause
 const MIN_VOICED_FRAMES = 18; // ignore blips under ~360 ms of voice
 
 /** Box filter decimator, good enough for speech. */
@@ -101,7 +106,9 @@ class VoiceDetector {
     } else {
       this.silence++;
     }
-    if (this.silence >= END_SILENCE_FRAMES) this.finish(false);
+    const n = this.frames.length;
+    const needed = n > 1000 ? END_SILENCE_VERY_LONG : n > 500 ? END_SILENCE_LONG : END_SILENCE_FRAMES;
+    if (this.silence >= needed) this.finish(false);
     else if (this.frames.length >= MAX_FRAMES) this.finish(true);
   }
   finish(keepGoing) {

@@ -5,24 +5,6 @@ const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const listener = new AudioKit.Listener(api);
 
-const MODEL_HINTS = {
-  stt: {
-    groq: 'whisper-large-v3-turbo',
-    openai: 'gpt-4o-mini-transcribe',
-    deepgram: 'nova-3',
-    azure: 'Your Whisper deployment name',
-    custom: 'Model name'
-  },
-  llm: {
-    anthropic: 'claude-haiku-5-5',
-    openai: 'Model name, e.g. gpt-4.1-mini',
-    groq: 'Model name, e.g. llama-3.3-70b-versatile',
-    gemini: 'Model name, e.g. gemini-2.5-flash',
-    azure: 'Your chat deployment name',
-    custom: 'Model name'
-  }
-};
-const URL_HINTS = { azure: 'https://your-resource.openai.azure.com', custom: 'https://your-server/v1' };
 const LEVEL_NAMES = { auto: 'level taken from your resume', junior: 'junior level', mid: 'mid-level', senior: 'senior level', lead: 'lead level' };
 
 let info = null;
@@ -158,14 +140,6 @@ function bindDrop(zone, onPaths) {
 
 /* ---------------- settings form ---------------- */
 
-function buildPresetSelects() {
-  for (const s of $$('select[data-presets]')) {
-    const presets = info.presets[s.dataset.presets];
-    s.textContent = '';
-    for (const [id, p] of Object.entries(presets)) s.append(el('option', { value: id }, p.label));
-  }
-}
-
 function getPath(obj, path) {
   return path.split('.').reduce((o, k) => (o == null ? undefined : o[k]), obj);
 }
@@ -177,26 +151,13 @@ function setPath(obj, path, value) {
   o[keys[keys.length - 1]] = value;
 }
 
-function updateProviderHints(kind) {
-  const provider = $(`[name="${kind}.provider"]`).value;
-  const preset = info.presets[kind][provider] || {};
-  $(`[name="${kind}.model"]`).placeholder = MODEL_HINTS[kind][provider] || '';
-  $(`[name="${kind}.baseUrl"]`).placeholder = preset.baseUrl || URL_HINTS[provider] || '';
-  $(`[data-label="${kind}.model"]`).textContent = provider === 'azure' ? 'Deployment name' : 'Model';
-  $(`.azure-only[data-for="${kind}"]`).classList.toggle('hidden', provider !== 'azure');
-}
-
 function fillSettingsForm() {
   const form = $('#settingsForm');
   for (const input of $$('[name]', form)) {
     const v = getPath(settings, input.name);
     if (input.type === 'checkbox') input.checked = Boolean(v);
     else if (input.type === 'radio') input.checked = input.value === v;
-    else if (input.type === 'password') {
-      input.value = '';
-      const has = getPath(settings, input.name.replace('apiKey', 'hasKey'));
-      input.placeholder = has ? 'Saved. Leave blank to keep it' : 'Paste your API key';
-    } else if (v !== undefined && v !== null) {
+    else if (v !== undefined && v !== null) {
       if (input.tagName === 'SELECT' && v !== '' && ![...input.options].some((o) => o.value === String(v))) {
         input.append(el('option', { value: String(v) }, input.name === 'audio.micDeviceId' ? 'Saved microphone' : String(v)));
       }
@@ -204,8 +165,103 @@ function fillSettingsForm() {
     }
   }
   $('#sensValue').textContent = settings.audio.sensitivity;
-  updateProviderHints('stt');
-  updateProviderHints('llm');
+  renderEngines();
+}
+
+/* ---------------- AI keys ---------------- */
+
+const lastTest = {};
+
+function hasAnyKey() {
+  return Object.values(settings.keyStatus || {}).some(Boolean);
+}
+
+function canHear() {
+  return Object.entries(settings.keyStatus || {}).some(([id, has]) => has && info.engines[id] && info.engines[id].hears);
+}
+
+function renderEngines() {
+  const t = $('#engineTable');
+  t.textContent = '';
+  t.append(el('tr', {}, el('th', {}, 'Service'), el('th', {}, 'Key'), el('th', {}, 'Used for'), el('th', {}, 'Last test'), el('th', {})));
+  for (const [id, e] of Object.entries(info.engines)) {
+    const has = Boolean(settings.keyStatus && settings.keyStatus[id]);
+    const test = lastTest[id];
+    let testCell = '';
+    let testClass = '';
+    if (test) {
+      const parts = [];
+      if (test.answers) parts.push(test.answers.ok ? `answers OK (${test.answers.model}, ${(test.answers.ms / 1000).toFixed(1)} s)` : `answers failed: ${test.answers.error}`);
+      if (test.stt) parts.push(test.stt.ok ? `hearing OK (${test.stt.model}, ${(test.stt.ms / 1000).toFixed(1)} s)` : `hearing failed: ${test.stt.error}`);
+      testCell = parts.join(' · ');
+      testClass = parts.length && [test.answers, test.stt].filter(Boolean).every((x) => x.ok) ? 'ok' : 'bad';
+    }
+    t.append(el('tr', {},
+      el('td', {}, el('b', {}, e.label)),
+      el('td', { class: has ? 'ok' : 'muted' }, has ? 'Saved' : 'Not added'),
+      el('td', {}, e.hears ? 'Hearing, answers, screenshots' : 'Answers, screenshots'),
+      el('td', { class: 'test-cell ' + testClass }, testCell),
+      el('td', {}, has ? el('button', { type: 'button', class: 'btn ghost small danger', onclick: () => removeKey(id, e.label) }, 'Remove') : '')));
+  }
+}
+
+async function addKey() {
+  const input = $('#newKey');
+  const out = $('#addKeyResult');
+  const key = input.value.trim();
+  if (!key) return;
+  const r = await api.addKey(key);
+  input.value = '';
+  out.className = 'test-result ' + (r.ok ? 'ok' : 'bad');
+  out.textContent = r.ok ? `${r.label} key saved. Testing it now...` : r.error;
+  if (!r.ok) return;
+  settings = r.settings;
+  delete lastTest[r.engine];
+  renderEngines();
+  checkReady();
+  await testAll();
+  const row = lastTest[r.engine];
+  const good = row && row.answers && row.answers.ok;
+  out.className = 'test-result ' + (good ? 'ok' : 'bad');
+  out.textContent = good ? `${r.label} key saved and working.` : `${r.label} key saved, but the test failed. See the table below.`;
+}
+
+async function removeKey(id, label) {
+  if (!confirm(`Remove the saved ${label} key?`)) return;
+  settings = await api.removeKey(id);
+  delete lastTest[id];
+  renderEngines();
+  checkReady();
+}
+
+async function testAll() {
+  const out = $('#testAllResult');
+  if (!hasAnyKey()) {
+    out.className = 'test-result bad';
+    out.textContent = 'Add a key first.';
+    return;
+  }
+  const btn = $('#testAll');
+  btn.disabled = true;
+  out.className = 'test-result';
+  out.textContent = 'Testing every engine, this takes a few seconds...';
+  try {
+    const rows = await api.testAI();
+    for (const r of rows) if (r.hasKey) lastTest[r.engine] = r;
+    const tested = rows.filter((r) => r.hasKey);
+    const working = tested.filter((r) => r.answers && r.answers.ok);
+    const hearing = tested.filter((r) => r.stt && r.stt.ok);
+    out.className = 'test-result ' + (working.length && hearing.length ? 'ok' : 'bad');
+    out.textContent = !working.length ? 'No engine could write answers. Check the keys below.'
+      : !hearing.length ? 'Answers work, but no engine can hear the meeting. Add an OpenAI, Groq or Gemini key.'
+        : `Ready. ${working.length} of ${tested.length} services working.`;
+  } catch (e) {
+    out.className = 'test-result bad';
+    out.textContent = e.message;
+  } finally {
+    btn.disabled = false;
+    renderEngines();
+  }
 }
 
 function collectSettings() {
@@ -230,16 +286,6 @@ async function saveSettings(quiet) {
   }
 }
 
-async function runTest(kind) {
-  const out = $(kind === 'stt' ? '#testSttResult' : '#testLlmResult');
-  out.className = 'test-result';
-  out.textContent = 'Testing...';
-  await saveSettings(true);
-  const r = kind === 'stt' ? await api.testSTT() : await api.testLLM();
-  out.className = 'test-result ' + (r.ok ? 'ok' : 'bad');
-  out.textContent = r.ok ? `Connected in ${r.ms} ms` : r.error;
-}
-
 async function refreshMics() {
   const sel = $('#micSelect');
   try {
@@ -258,11 +304,8 @@ async function refreshMics() {
 }
 
 function checkReady() {
-  const missing = [];
-  if (!settings.stt.hasKey) missing.push('speech to text');
-  if (!settings.llm.hasKey) missing.push('answers');
-  if (missing.length) {
-    banner(`Add your ${missing.join(' and ')} API key in Settings to get started.`, 'warn', { label: 'Open settings', run: () => showTab('settings') });
+  if (!hasAnyKey()) {
+    banner('Paste an AI key in Settings to get started.', 'warn', { label: 'Open settings', run: () => showTab('settings') });
   } else if (!$('#banner').classList.contains('error')) {
     $('#banner').classList.add('hidden');
   }
@@ -271,10 +314,10 @@ function checkReady() {
 /* ---------------- meeting ---------------- */
 
 async function startMeeting() {
-  if (!settings.llm.hasKey) return banner('Add an answers API key in Settings first.', 'warn', { label: 'Open settings', run: () => showTab('settings') });
+  if (!hasAnyKey()) return banner('Paste an AI key in Settings first.', 'warn', { label: 'Open settings', run: () => showTab('settings') });
   const wantsAudio = settings.audio.system || settings.audio.mic;
-  if (wantsAudio && !settings.stt.hasKey) {
-    return banner('Add a speech to text API key in Settings so the meeting can be heard.', 'warn', { label: 'Open settings', run: () => showTab('settings') });
+  if (wantsAudio && !canHear()) {
+    return banner('A Claude key can answer but cannot hear. Add an OpenAI, Groq or Gemini key so the meeting can be heard.', 'warn', { label: 'Open settings', run: () => showTab('settings') });
   }
   const buttons = [$('#startBtn'), $('#startBtn2')];
   buttons.forEach((b) => { b.disabled = true; b.textContent = 'Starting...'; });
@@ -309,6 +352,8 @@ function onCopilotEvent(e) {
     box.append(el('span', { class: 'body' }));
   } else if (e.type === 'answer-delta' && e.id === testAnswerId) {
     $('.body', box).textContent += e.delta;
+  } else if (e.type === 'answer-end' && e.id === testAnswerId && e.engine) {
+    $('.meta', box).textContent += ` by ${e.engine}`;
   } else if (e.type === 'error') {
     box.className = 'answer-box error';
     box.textContent = e.message;
@@ -353,17 +398,11 @@ function bind() {
   });
 
   $('#settingsForm').addEventListener('submit', (e) => { e.preventDefault(); saveSettings(false); });
-  $('[name="stt.provider"]').addEventListener('change', () => updateProviderHints('stt'));
-  $('[name="llm.provider"]').addEventListener('change', () => updateProviderHints('llm'));
   $('[name="audio.sensitivity"]').addEventListener('input', (e) => { $('#sensValue').textContent = e.target.value; });
-  $('#testStt').addEventListener('click', () => runTest('stt'));
-  $('#testLlm').addEventListener('click', () => runTest('llm'));
+  $('#addKey').addEventListener('click', addKey);
+  $('#newKey').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addKey(); } });
+  $('#testAll').addEventListener('click', async () => { await saveSettings(true); testAll(); });
   $('#refreshMics').addEventListener('click', refreshMics);
-  $$('[data-clear]').forEach((b) => b.addEventListener('click', async () => {
-    settings = await api.saveSettings({ [b.dataset.clear]: { clearKey: true } });
-    fillSettingsForm();
-    checkReady();
-  }));
 
   api.on('copilot:event', onCopilotEvent);
   api.on('audio:control', ({ cmd }) => {
@@ -387,7 +426,6 @@ function renderHotkeys() {
   info = await api.info();
   settings = await api.getSettings();
   ws = await api.getWorkspace();
-  buildPresetSelects();
   fillSettingsForm();
   renderWorkspace();
   renderHotkeys();
