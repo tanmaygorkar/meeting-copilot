@@ -62,9 +62,13 @@ On a Mac use `Cmd+Option` instead of `Ctrl+Alt`. These shortcuts avoid Teams' ow
 
 * Windows 10 version 2004 or newer, or Windows 11 (macOS works with the notes below)
 * Node.js 20 or newer (only to run from source or build the installer)
-* Two API keys:
-  * **Speech to text:** Groq (recommended, fast and cheap, model `whisper-large-v3-turbo`), OpenAI, Deepgram, Azure OpenAI or any OpenAI-compatible server
-  * **Answers:** Anthropic Claude (default, model `claude-haiku-5-5`, also reads screenshots), OpenAI, Groq, Gemini, Azure OpenAI or any OpenAI-compatible server. For the screenshot button the model must accept images.
+* At least one AI key. Paste any of these in **Settings > AI keys**, the app recognises the service by itself:
+  * **OpenAI** (`sk-...`): hears the meeting most accurately, writes answers and reads screenshots. Recommended.
+  * **Groq** (`gsk_...`): very fast hearing and answers, has a free tier. A good backup.
+  * **Google Gemini** (`AIza...` or `AQ....`): hears, answers and reads screenshots. Another backup.
+  * **Anthropic Claude** (`sk-ant-...`): answers and reads screenshots, cannot hear.
+
+  With more than one key the app switches to another service by itself if one fails (bad key, no credit, outage). No model names or endpoint URLs to fill in.
 
 ## Run it
 
@@ -86,7 +90,7 @@ npm run dist:mac   # on a Mac: dist/Meeting-Copilot-Mac-arm64.dmg and dist/Meeti
 
 ## First time setup
 
-1. Open **Settings**. Enter your name, then fill in **Speech to text** and **Answers** (provider, API key, model). Press **Test connection** on both.
+1. Open **Settings**. Enter your name, paste your AI keys one by one and press **Add key**. Each key is tested straight away. **Test all engines** checks every key again.
 2. On the **Meeting** tab, add your resume and choose your level. Click **Sections** to check it was read correctly.
 3. Add the documents the meeting may cover.
 4. Ask a test question in step 3 of the Meeting tab.
@@ -104,7 +108,7 @@ npm run dist:mac   # on a Mac: dist/Meeting-Copilot-Mac-arm64.dmg and dist/Meeti
 
 * Everything is stored on your computer in `%APPDATA%\Meeting Copilot\data` (resume, documents, settings, meeting notes).
 * API keys are encrypted with Windows DPAPI (Keychain on Mac).
-* Meeting audio goes to the speech to text provider you choose. The transcript, resume, documents and screenshots go to the answer provider. Make sure that is fine with your company and the people in the meeting.
+* Meeting audio goes to the AI service that does the hearing. The transcript, resume, documents and screenshots go to the service that writes the answers. Make sure that is fine with your company and the people in the meeting.
 * Network calls use the Windows proxy and corporate certificates automatically.
 
 ## How the hiding works, and its limits
@@ -139,7 +143,8 @@ src/main/copilot.js     meeting flow: transcript, live bar, question check, stre
 src/main/prompts.js     answering prompt with resume, level and documents
 src/main/ingest.js      .docx / .pdf / .md / .txt / .html to heading-aware chunks
 src/main/retrieval.js   local search over documents, full mode, spelling hints
-src/main/providers.js   speech to text and answer model adapters (streaming, images)
+src/main/ai.js          picks the service and model for each job, falls back when one fails
+src/main/providers.js   adapters for OpenAI, Groq, Gemini and Claude (streaming, images, speech)
 src/main/store.js       settings, encrypted keys, resume, documents, notes
 src/renderer/audio.js   audio capture, resampling, voice detector
 src/renderer/setup.*    main window (Add resume, Add document, Settings)
@@ -149,6 +154,8 @@ src/renderer/overlay.*  meeting popup
 ## Tests
 
 ```bash
-npm test        # parsing, search, question detection, providers against a mock server, meeting flow
+npm test        # parsing, search, question detection, engine fallback, meeting flow
+npm run e2e     # the real app on a virtual screen with mock AI (Linux, xvfb)
+node test/real/run-real.js   # every AI service and model with real keys (OPENAI_API_KEY, GROQ_API_KEY, GEMINI_API_KEY)
 npm run e2e     # boots the real app (Linux with xvfb) and runs a full meeting against a mock AI server
 ```
