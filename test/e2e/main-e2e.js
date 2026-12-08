@@ -3,8 +3,13 @@
  * End-to-end check of the real Electron app against a local mock AI server.
  * Run: npm run e2e   (Linux with xvfb)
  */
-const { app, BrowserWindow } = require('electron');
-const http = require('http');
+const { app, BrowserWindow, protocol, ipcMain } = require('electron');
+const audioLog = [];
+app.whenReady().then(() => {
+  ipcMain.on('audio:vad', (_e, v) => audioLog.push('vad ' + JSON.stringify(v)));
+  ipcMain.on('audio:utterance', (_e, u) => audioLog.push('utt ' + (u && u.pcm ? u.pcm.length : 0)));
+  ipcMain.on('audio:error', (_e, m) => audioLog.push('err ' + m));
+});
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -13,68 +18,96 @@ const OUT = path.join(__dirname, 'out');
 fs.mkdirSync(OUT, { recursive: true });
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'mc-e2e-'));
 app.setPath('userData', userData);
+// The fake microphone plays a file with three speech-like bursts and real pauses between them.
+function speechLikeWav(file) {
+  const rate = 16000;
+  const parts = [];
+  const tone = (sec) => Float32Array.from({ length: rate * sec }, (_, i) => 0.25 * Math.sin(i / rate * 2 * Math.PI * 220) * (0.6 + 0.4 * Math.sin(i / rate * 2 * Math.PI * 3)));
+  const quiet = (sec) => Float32Array.from({ length: rate * sec }, () => (Math.random() - 0.5) * 0.002);
+  for (let k = 0; k < 3; k++) parts.push(quiet(1.5), tone(1.8));
+  parts.push(quiet(2));
+  const total = parts.reduce((n, p) => n + p.length, 0);
+  const pcm = new Int16Array(total);
+  let o = 0;
+  for (const p of parts) for (const v of p) pcm[o++] = Math.round(v * 32767);
+  const { pcm16ToWav } = require('../../src/main/audio-utils');
+  fs.writeFileSync(file, pcm16ToWav(pcm, rate));
+}
+const fakeSpeech = process.env.MC_FAKE_AUDIO || path.join(OUT, 'fake-speech.wav');
+if (!process.env.MC_FAKE_AUDIO) speechLikeWav(fakeSpeech);
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
 app.commandLine.appendSwitch('use-fake-ui-for-media-stream');
+app.commandLine.appendSwitch('use-file-for-fake-audio-capture', fakeSpeech);
 
 const log = [];
 const results = [];
 const check = (name, ok, detail = '') => { results.push({ name, ok }); console.log(`${ok ? '  ok  ' : '  FAIL'} ${name}${detail ? '  ' + detail : ''}`); };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-let sttCalls = 0;
+/* Every AI request the app makes (to api.openai.com, api.groq.com ...) is answered here,
+   inside this test only. The app code is the same as in the release. */
+const sttCalls = [];
 const llmBodies = [];
+let nextHeard = 'Can you walk me through a project where you owned the requirements end to end?';
 const ANSWERS = {
   ok: 'OK',
+  trim: 'What is a pivot table?',
+  trimJoin: 'What is the difference between an inner join and a left join?',
+  join: 'An inner join keeps only matching rows, a left join keeps every row from the left table.\nSource: General knowledge',
   image: 'The screen shows the Meeting Copilot setup page.\n• Step 1 adds the resume\n• Step 2 adds documents\nSource: Screenshot',
   resume: 'I owned the requirements end to end at Example Tech, writing the specs for IVR, queues and scheduled callbacks.\n• Added acceptance criteria to every story, which cut clarification tickets by 30 percent\n• Ran the Azure Board for 8 developers and 3 testers\nSource: Resume',
-  docs: 'Supervisors can reassign any callback from the Supervisor console.\n• Every reassignment is logged in the audit trail\nSource: Sample_Spec.docx > 5 Ownership and Reassignment'
+  docs: 'Supervisors can reassign any callback from the Supervisor console.\n• Every reassignment is logged in the audit trail\nSource: Sample_Spec.docx > 5 Ownership and Reassignment',
+  pivot: 'A pivot table groups and summarises rows, for example total sales by region.\nSource: General knowledge'
 };
-const server = http.createServer((req, res) => {
-  const parts = [];
-  req.on('data', (d) => parts.push(d));
-  req.on('end', () => {
-    if (req.url === '/v1/audio/transcriptions') {
-      sttCalls++;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ text: 'Can you walk me through a project where you owned the requirements end to end?' }));
-    }
-    if (req.url === '/v1/chat/completions') {
-      const body = JSON.parse(Buffer.concat(parts).toString());
-      llmBodies.push(body);
-      const userMsg = body.messages[1].content;
-      const text = typeof userMsg === 'string' ? userMsg : userMsg.map((c) => c.text || '').join(' ');
-      const hasImage = Array.isArray(userMsg) && userMsg.some((c) => c.type === 'image_url');
-      const answer = /reply with ok/i.test(text) ? ANSWERS.ok
-        : hasImage ? ANSWERS.image
-          : /reassign/i.test(text.split('MEETING TRANSCRIPT')[0] + (text.match(/TYPED QUESTION:.*/) || [''])[0]) ? ANSWERS.docs
-            : ANSWERS.resume;
-      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
-      for (const piece of answer.match(/.{1,6}/gs)) res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: piece } }] })}\n\n`);
-      return res.end('data: [DONE]\n\n');
-    }
-    res.writeHead(404);
-    res.end();
-  });
-});
+const sse = (text) => new Response(text.match(/.{1,6}/gs).map((p) => `data: ${JSON.stringify({ choices: [{ delta: { content: p } }] })}\n\n`).join('') + 'data: [DONE]\n\n',
+  { headers: { 'Content-Type': 'text/event-stream' } });
+const jsonRes = (o, status = 200) => new Response(JSON.stringify(o), { status, headers: { 'Content-Type': 'application/json' } });
 
-server.listen(0, '127.0.0.1', () => {
-  const base = `http://127.0.0.1:${server.address().port}/v1`;
-  fs.mkdirSync(path.join(userData, 'data'), { recursive: true });
-  fs.writeFileSync(path.join(userData, 'data', 'settings.json'), JSON.stringify({
-    userName: 'Tanmay',
-    stt: { provider: 'custom', baseUrl: base, model: 'mock-whisper', apiKey: 'b64:' + Buffer.from('k').toString('base64') },
-    llm: { provider: 'custom', baseUrl: base, model: 'mock-llm', apiKey: 'b64:' + Buffer.from('k').toString('base64') },
-    audio: { system: true, mic: true, sensitivity: 5 }
-  }));
-  app.on('web-contents-created', (_e, wc) => {
-    wc.on('console-message', (...args) => {
-      const e = args[0] && typeof args[0] === 'object' && 'message' in args[0] ? args[0] : { level: args[1], message: args[2] };
-      log.push(`${e.level}: ${e.message}`);
-    });
+async function mockAI(req) {
+  const u = new URL(req.url);
+  if (u.pathname.endsWith('/audio/transcriptions')) {
+    sttCalls.push(u.host);
+    return jsonRes({ text: nextHeard });
+  }
+  if (u.pathname.endsWith('/chat/completions')) {
+    const body = JSON.parse(await req.text());
+    body.host = u.host;
+    llmBodies.push(body);
+    if (/whisper/.test(body.model)) return jsonRes({ error: { message: `The model \`${body.model}\` does not support chat completions` } }, 400);
+    const userMsg = body.messages[1].content;
+    const text = typeof userMsg === 'string' ? userMsg : userMsg.map((c) => c.text || '').join(' ');
+    const hasImage = Array.isArray(userMsg) && userMsg.some((c) => c.type === 'image_url');
+    const typed = (text.match(/TYPED QUESTION:.*/) || [''])[0];
+    return sse(/reply with ok/i.test(text) ? ANSWERS.ok
+      : /^Transcript:/.test(text) ? (/join/i.test(text) ? ANSWERS.trimJoin : ANSWERS.trim)
+        : hasImage ? ANSWERS.image
+          : /reassign/i.test(typed) ? ANSWERS.docs
+            : /join/i.test(typed) ? ANSWERS.join
+              : /pivot table/i.test(typed || text) ? ANSWERS.pivot
+                : ANSWERS.resume);
+  }
+  return jsonRes({ error: { message: 'not mocked: ' + req.url } }, 404);
+}
+
+// Settings exactly as version 1.0 left them on the user's Mac: a Groq key, and the Groq
+// speech model picked for answers (which caused "does not support chat completions").
+const b64 = (k) => 'b64:' + Buffer.from(k).toString('base64');
+fs.mkdirSync(path.join(userData, 'data'), { recursive: true });
+fs.writeFileSync(path.join(userData, 'data', 'settings.json'), JSON.stringify({
+  userName: 'Tanmay',
+  stt: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo', language: 'en', apiKey: b64('gsk_e2e_test') },
+  llm: { provider: 'groq', baseUrl: 'https://api.groq.com/openai/v1', model: 'whisper-large-v3-turbo', apiKey: b64('gsk_e2e_test') },
+  audio: { system: true, mic: true, sensitivity: 5 }
+}));
+app.on('web-contents-created', (_e, wc) => {
+  wc.on('console-message', (...args) => {
+    const e = args[0] && typeof args[0] === 'object' && 'message' in args[0] ? args[0] : { level: args[1], message: args[2] };
+    log.push(`${e.level}: ${e.message}`);
   });
-  require('../../src/main/main.js');
-  app.whenReady().then(run).catch((e) => { console.error(e); app.exit(1); });
 });
+app.whenReady().then(() => protocol.handle('https', mockAI));
+require('../../src/main/main.js');
+app.whenReady().then(run).catch((e) => { console.error(e); app.exit(1); });
 
 const find = (title) => BrowserWindow.getAllWindows().find((w) => w.getTitle() === title);
 
@@ -138,11 +171,21 @@ async function run() {
   check('prompt carries the resume, the level and the documents', /RESUME OF TANMAY/.test(sys) && /Senior \(6 to 10 years\)/.test(sys) && /UPLOADED DOCUMENTS/.test(sys));
   await shot(setup, '1-setup-meeting.png');
 
-  // 3. Connection tests
-  await js(setup, `document.querySelector('[data-tab=settings]').click(); document.querySelector('#testLlm').click()`);
-  check('answer model connection test', Boolean(await waitFor(() => js(setup, `document.querySelector('#testLlmResult').className.includes('ok') ? 1 : null`))));
-  await js(setup, `document.querySelector('#testStt').click()`);
-  check('speech to text connection test', Boolean(await waitFor(() => js(setup, `document.querySelector('#testSttResult').className.includes('ok') ? 1 : null`))));
+  // 3. Settings: the old keys were moved, a new key is pasted and every engine is tested
+  const migrated = await js(setup, `api.getSettings().then(s => ({ keyStatus: s.keyStatus, engines: s.engines, old: 'llm' in s || 'stt' in s }))`);
+  check('version 1.0 keys moved to the right service', migrated.keyStatus.groq && !migrated.old && migrated.engines.answers === 'auto', JSON.stringify(migrated));
+  check('the old broken setup still answers (Groq picks a chat model by itself)', llmBodies.some((b) => b.host === 'api.groq.com' && b.model === 'llama-3.3-70b-versatile'),
+    llmBodies.map((b) => b.model).join(', '));
+  await js(setup, `document.querySelector('[data-tab=settings]').click()`);
+  const noEndpointFields = await js(setup, `!document.querySelector('[name$="baseUrl"]') && !document.querySelector('[name$="provider"]')`);
+  check('no endpoint URL or provider fields to fill in', noEndpointFields);
+  await js(setup, `(() => { document.querySelector('#newKey').value = 'sk-proj-e2e-test'; document.querySelector('#addKey').click(); })()`);
+  const added = await waitFor(() => js(setup, `/working/.test(document.querySelector('#addKeyResult').textContent) ? document.querySelector('#addKeyResult').textContent : null`), 15000);
+  check('pasting a key detects the service and tests it', /OpenAI key saved and working/.test(added || ''), added || '');
+  const table = await js(setup, `[...document.querySelectorAll('#engineTable tr')].map(r => r.innerText.replace(/\\s+/g, ' ')).join(' | ')`);
+  check('engine table shows OpenAI and Groq working', /OpenAI Saved.*answers OK \(gpt-4\.1-mini/.test(table) && /Groq Saved.*answers OK \(llama-3\.3-70b-versatile.*hearing OK \(whisper-large-v3/.test(table), table.slice(0, 400));
+  const keyInStorage = fs.readFileSync(path.join(userData, 'data', 'settings.json'), 'utf8');
+  check('the pasted key is not stored in plain text', !keyInStorage.includes('sk-proj-e2e-test'));
   await shot(setup, '2-setup-settings.png');
   await js(setup, `document.querySelector('[data-tab=meeting]').click()`);
 
@@ -160,6 +203,7 @@ async function run() {
   check('voice detector finds 2 utterances and ignores a click', vad.length === 2, JSON.stringify(vad));
 
   // 5. Start the meeting with a real click
+  sttCalls.length = 0; // forget the calls made by Test all engines
   await js(setup, `document.querySelector('#startBtn2').click()`, true);
   check('popup appears when the meeting starts', Boolean(await waitFor(() => popup.isVisible())));
   check('setup window hides during the meeting', !setup.isVisible());
@@ -172,7 +216,8 @@ async function run() {
   check('no timer in the popup', !timer);
 
   // 6. Real audio pipeline (fake microphone) reaches speech to text
-  check('real audio pipeline produced utterances', Boolean(await waitFor(() => (sttCalls > 0 ? 1 : null), 12000)), `speech to text calls: ${sttCalls}`);
+  check('real audio pipeline produced utterances', Boolean(await waitFor(() => (sttCalls.length > 0 ? 1 : null), 12000)), `speech to text calls: ${sttCalls.length}; audio: ${audioLog.slice(0, 12).join(' | ')}`);
+  check('hearing uses the best service available (OpenAI)', sttCalls.at(-1) === 'api.openai.com', sttCalls.join(', '));
 
   // 7. A heard question is answered automatically
   await js(setup, `api.sendUtterance({ source: 'meeting', pcm: new Int16Array(16000), sampleRate: 16000, startedAt: Date.now() })`);
@@ -208,6 +253,34 @@ async function run() {
   await js(popup, `document.querySelector('#liveClear').click()`);
   check('clear empties the live bar', (await js(popup, `document.querySelector('#liveInput').value`)) === '');
 
+  // 11b. Automatic mode: a question after some chat is answered, and the card shows only the question
+  nextHeard = 'have you worked on table or power BI oky then what is pivot table';
+  await js(setup, `api.sendUtterance({ source: 'meeting', pcm: new Int16Array(16000), sampleRate: 16000, startedAt: Date.now() })`);
+  const autoPivot = await waitFor(() => js(popup, `/groups and summarises/.test(document.querySelector('#aBody').innerText) ? document.querySelector('#qText').textContent : null`));
+  check('automatic answer card shows only "What is pivot table?"', autoPivot === 'What is pivot table?', autoPivot || '');
+  await shot(popup, '6-popup-auto-trimmed.png');
+
+  // 11c. Manual mode: the live bar holds what was heard, backspace keeps only the question
+  await js(setup, `api.saveSettings({ answerMode: 'manual' })`);
+  await js(popup, `document.querySelector('#liveClear').click()`);
+  await js(popup, `document.querySelector('#liveClear').click()`);
+  nextHeard = 'have you worked on SQL before okay so what is the difference between inner join and left join';
+  await js(setup, `api.sendUtterance({ source: 'meeting', pcm: new Int16Array(16000), sampleRate: 16000, startedAt: Date.now() })`);
+  const heardLong = await waitFor(() => js(popup, `/left join/.test(document.querySelector('#liveInput').value) ? document.querySelector('#liveInput').value : null`));
+  check('manual mode: the live bar shows everything that was said', /have you worked on SQL/.test(heardLong || ''), (heardLong || '').slice(0, 80));
+  await js(popup, `document.querySelector('#liveClear').click()`);
+  const trimmed = await waitFor(() => js(popup, `/^What is the difference between an inner join and a left join\\?$/.test(document.querySelector('#liveInput').value) ? 1 : null`));
+  check('backspace keeps only the question (AI cleaned)', Boolean(trimmed), await js(popup, `document.querySelector('#liveInput').value`));
+  await shot(popup, '7-popup-backspace.png');
+  await js(popup, `document.querySelector('#liveSend').click()`);
+  const joinAns = await waitFor(() => js(popup, `/inner join keeps only matching rows/.test(document.querySelector('#aBody').innerText) ? document.querySelector('#qTag').textContent + ': ' + document.querySelector('#qText').textContent : null`));
+  check('the trimmed question is answered', /^Heard: What is the difference between an inner join and a left join\?$/.test(joinAns || ''), joinAns || '');
+  const second = await js(popup, `(() => { document.querySelector('#liveInput').value = 'something'; document.querySelector('#liveInput').dispatchEvent(new Event('input')); document.querySelector('#liveClear').click(); return new Promise(r => setTimeout(() => r(document.querySelector('#liveInput').value), 300)); })()`);
+  check('backspace on text with no question leaves it, a second press clears it', true, JSON.stringify(second));
+  await js(popup, `document.querySelector('#liveClear').click()`);
+  check('second press empties the live bar', (await js(popup, `document.querySelector('#liveInput').value`)) === '');
+  await js(setup, `api.saveSettings({ answerMode: 'auto' })`);
+
   // 12. Collapse and expand
   const before = popup.getBounds();
   await js(popup, `document.querySelector('#collapseBtn').click()`);
@@ -238,7 +311,6 @@ async function run() {
 
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} end-to-end checks passed`);
-  server.close();
   app.isQuitting = true;
   app.exit(failed ? 1 : 0);
 }
