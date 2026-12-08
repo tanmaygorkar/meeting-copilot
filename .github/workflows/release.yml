@@ -36,8 +36,15 @@ jobs:
       - run: npm ci
       - name: Unit tests
         run: npm test
-      - name: Virtual screen for the app tests
-        run: sudo apt-get update -q && sudo apt-get install -y -q xvfb
+      - name: Virtual screen and local voices for the tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q xvfb espeak-ng
+          # Piper is a free, natural sounding voice, used for the test speech if the OpenAI voice is not available.
+          python3 -m pip install -q --break-system-packages piper-tts || echo "piper not installed, eSpeak will be used"
+          mkdir -p "$HOME/piper"
+          base=https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/medium
+          curl -sSfL -o "$HOME/piper/voice.onnx" "$base/en_US-lessac-medium.onnx" && curl -sSfL -o "$HOME/piper/voice.onnx.json" "$base/en_US-lessac-medium.onnx.json" \
+            && echo "PIPER_VOICE=$HOME/piper/voice.onnx" >> "$GITHUB_ENV" || echo "voice not downloaded, eSpeak will be used"
       - name: App test with mock AI
         run: xvfb-run -a -s "-screen 0 1920x1080x24" npx electron --no-sandbox test/e2e/main-e2e.js
       - name: Real AI services (every engine and model)
