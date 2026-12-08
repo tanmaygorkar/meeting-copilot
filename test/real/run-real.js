@@ -387,7 +387,7 @@ async function appFlows(speech) {
     }
     if (start) {
       const secs = (start.at - t0) / 1000;
-      record(S, `speed for "${u.id}"`, secs <= 8 ? 'pass' : 'warn', `${secs.toFixed(1)} s from end of speech to first words on screen`);
+      record(S, `speed for "${u.id}"`, secs <= 5 ? 'pass' : secs <= 12 ? 'warn' : 'fail', `${secs.toFixed(1)} s from end of speech to first words on screen`);
     }
   }
 
@@ -429,6 +429,38 @@ async function appFlows(speech) {
       trimmed ? `"${trimmed.text}" in ${((trimmed.at - t0) / 1000).toFixed(1)} s` : 'no result in 10 s');
   }
   copilot.endSession();
+
+  // A document as big as a real functional spec, with one fact in the middle
+  {
+    const topics = ['Login', 'Agent states', 'Queue routing', 'Wrap up codes', 'Reports', 'Dialer pacing', 'Recording', 'Audit trail', 'SLA alerts', 'Wallboard'];
+    let md = '# AcmeConnect Contact Center Functional Specification\n\n';
+    for (let i = 1; i <= 40; i++) {
+      const t = topics[i % topics.length];
+      md += `## ${i} ${t} rules, part ${Math.ceil(i / 10)}\n\n`;
+      for (let k = 1; k <= 6; k++) {
+        md += `${i}.${k} The ${t.toLowerCase()} module validates every request from the agent desktop and the supervisor console. ` +
+          `When a rule fails the system shows a clear message, writes an audit entry with the user, time and old and new values, ` +
+          `and the configuration can be changed by an administrator without a release. Default values come from the tenant settings.\n\n`;
+      }
+      if (i === 21) md += '21.7 VIP callbacks that are not answered escalate to the supervisor after 47 minutes, and the supervisor gets a desktop alert.\n\n';
+    }
+    const file = path.join(os.tmpdir(), 'AcmeConnect_Full_FS.md');
+    fs.writeFileSync(file, md);
+    const big = await ingestFile(file, { docId: 'bigfs' });
+    store.addDoc({ id: 'bigfs', name: big.name, ext: big.ext, size: md.length, chars: big.chars, chunks: big.chunks });
+    copilot.retrieval = new Retrieval(store);
+    let n = events.length;
+    const t0 = Date.now();
+    copilot.ask('After how many minutes do unanswered VIP callbacks escalate to the supervisor?', { origin: 'setup' });
+    await idle();
+    const st = events.slice(n).find((e) => e.type === 'answer-start');
+    const a = answersSince(n)[0];
+    const secs = st ? (st.at - t0) / 1000 : 0;
+    record(S, `large document (${Math.round(big.chars / 1000)}k characters): finds a fact in the middle`, a && /\b47\b/.test(a.text) ? 'pass' : 'fail',
+      a ? `${a.text.slice(0, 140)} by ${a.engine}; first words after ${secs.toFixed(1)} s` : 'no answer');
+    if (st) record(S, 'large document: speed', secs <= 6 ? 'pass' : secs <= 12 ? 'warn' : 'fail', `${secs.toFixed(1)} s to first words`);
+    store.removeDoc('bigfs');
+  }
 
   // Fallback: a broken key in first place is skipped automatically
   const others = Object.keys(KEYS).filter((e) => e !== 'openai');
