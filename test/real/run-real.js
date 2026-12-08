@@ -30,9 +30,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const rows = [];
 const tables = {};
 function record(section, name, status, detail = '') {
-  rows.push({ section, name, status, detail: String(detail).replace(/\s+/g, ' ').slice(0, 300) });
+  const full = String(detail).replace(/\s+/g, ' ');
+  // Errors, warnings and model lists are kept whole: they are what gets fixed next.
+  const keep = status === 'fail' || status === 'warn' || section === 'models' || section === 'keys' ? 2000 : 400;
+  rows.push({ section, name, status, detail: full.slice(0, keep) });
   const mark = { pass: 'ok  ', fail: 'FAIL', warn: 'WARN', info: 'info', skip: 'skip' }[status];
-  console.log(`  ${mark} [${section}] ${name}${detail ? '  ' + String(detail).replace(/\s+/g, ' ').slice(0, 220) : ''}`);
+  console.log(`  ${mark} [${section}] ${name}${full ? '  ' + full.slice(0, keep) : ''}`);
 }
 function tableRow(name, cells) { (tables[name] = tables[name] || []).push(cells); }
 async function check(section, name, fn, { core = true } = {}) {
@@ -96,7 +99,52 @@ const UTTERANCES = [
   { id: 'docs', text: 'In the scheduled callback feature, what is the maximum number of retry attempts?' }
 ];
 
+/* Speech for the tests. OpenAI's voice is the most natural; if that account cannot be used,
+   Piper (a free voice that runs on the test machine) and then eSpeak are used instead. */
+const { execFileSync } = require('child_process');
+function readWav(file) {
+  const b = fs.readFileSync(file);
+  let o = 12;
+  let rate = 16000;
+  let data = null;
+  while (o + 8 <= b.length) {
+    const id = b.toString('ascii', o, o + 4);
+    const size = b.readUInt32LE(o + 4);
+    if (id === 'fmt ') rate = b.readUInt32LE(o + 12);
+    if (id === 'data') { data = b.subarray(o + 8, o + 8 + size); break; }
+    o += 8 + size + (size % 2);
+  }
+  const pcm = new Int16Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.length - (data.length % 2)));
+  return rate === 16000 ? pcm : resample(pcm, rate, 16000);
+}
+function localTts(text) {
+  const out = path.join(os.tmpdir(), `tts-${Date.now()}.wav`);
+  const errors = [];
+  if (process.env.PIPER_VOICE && fs.existsSync(process.env.PIPER_VOICE)) {
+    try {
+      execFileSync('python3', ['-m', 'piper', '-m', process.env.PIPER_VOICE, '-f', out], { input: text, stdio: ['pipe', 'ignore', 'pipe'] });
+      return { pcm: readWav(out), model: 'Piper (local voice)' };
+    } catch (e) { errors.push('piper: ' + String(e.stderr || e.message).slice(0, 200)); }
+  }
+  try {
+    execFileSync('espeak-ng', ['-v', 'en-us', '-s', '150', '-w', out, text]);
+    return { pcm: readWav(out), model: 'eSpeak (local voice)' };
+  } catch (e) { errors.push('espeak: ' + e.message); }
+  throw new Error(errors.join(' | '));
+}
+
+let openaiTtsError = null;
 async function tts(text) {
+  if (KEYS.openai && !openaiTtsError) {
+    try { return await openaiTts(text); } catch (e) {
+      openaiTtsError = e;
+      record('speech', 'OpenAI voice for the test speech', 'warn', `${e.message}. Using a local voice instead.`);
+    }
+  }
+  return localTts(text);
+}
+
+async function openaiTts(text) {
   const attempts = [
     { model: 'gpt-4o-mini-tts', voice: 'alloy', instructions: 'Speak in a natural Indian English accent, like an interviewer on a video call. Normal pace.' },
     { model: 'tts-1', voice: 'alloy' }
@@ -181,8 +229,16 @@ async function main() {
     try {
       let ids = [];
       if (engine === 'openai' || engine === 'groq') ids = await P.openaiListModels({ baseUrl: ENGINES[engine].baseUrl, apiKey: KEYS[engine], fetchImpl: fetch });
-      else if (engine === 'gemini' && geminiEp && geminiEp.endpoint) ids = await P.geminiListModels({ endpoint: geminiEp.endpoint, apiKey: KEYS.gemini, fetchImpl: fetch });
-      else continue;
+      else if (engine === 'gemini') {
+        for (const ep of geminiEp && geminiEp.endpoint ? [geminiEp.endpoint] : ['studio', 'vertex']) {
+          try {
+            ids = ids.concat(await P.geminiListModels({ endpoint: ep, apiKey: KEYS.gemini, fetchImpl: fetch }));
+          } catch (e) {
+            record('models', `Google Gemini model list on ${ep}`, 'info', e.message);
+          }
+        }
+        if (!ids.length) continue;
+      } else continue;
       const wanted = [...new Set([...ENGINES[engine].chat, ...ENGINES[engine].vision, ...ENGINES[engine].stt])];
       const missing = wanted.filter((m) => !ids.includes(m));
       const interesting = ids.filter((m) => /gpt-4\.1|gpt-4o|gpt-5|transcribe|whisper|llama|gpt-oss|gemini-[23]|qwen|kimi|scout|maverick/i.test(m)).sort();
@@ -193,10 +249,6 @@ async function main() {
   }
 
   /* speech for the tests */
-  if (!KEYS.openai) {
-    record('speech', 'generate interview speech', 'fail', 'OPENAI_API_KEY is needed to create the test speech');
-    return finish();
-  }
   const speech = {};
   for (const u of UTTERANCES) {
     try {
