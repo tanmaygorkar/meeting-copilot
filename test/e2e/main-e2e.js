@@ -181,7 +181,7 @@ async function run() {
   // 3. Settings: the old keys were moved, a new key is pasted and every engine is tested
   const migrated = await js(setup, `api.getSettings().then(s => ({ keyStatus: s.keyStatus, engines: s.engines, old: 'llm' in s || 'stt' in s }))`);
   check('version 1.0 keys moved to the right service', migrated.keyStatus.groq && !migrated.old && migrated.engines.answers === 'auto', JSON.stringify(migrated));
-  check('the old broken setup still answers (Groq picks a chat model by itself)', llmBodies.some((b) => b.host === 'api.groq.com' && b.model === 'llama-3.3-70b-versatile'),
+  check('the old broken setup still answers (Groq picks a chat model by itself)', llmBodies.some((b) => b.host === 'api.groq.com' && b.model === 'openai/gpt-oss-120b'),
     llmBodies.map((b) => b.model).join(', '));
   await js(setup, `document.querySelector('[data-tab=settings]').click()`);
   const noEndpointFields = await js(setup, `!document.querySelector('[name$="baseUrl"]') && !document.querySelector('[name$="provider"]')`);
@@ -190,7 +190,7 @@ async function run() {
   const added = await waitFor(() => js(setup, `/working/.test(document.querySelector('#addKeyResult').textContent) ? document.querySelector('#addKeyResult').textContent : null`), 15000);
   check('pasting a key detects the service and tests it', /OpenAI key saved and working/.test(added || ''), added || '');
   const table = await js(setup, `[...document.querySelectorAll('#engineTable tr')].map(r => r.innerText.replace(/\\s+/g, ' ')).join(' | ')`);
-  check('engine table shows OpenAI and Groq working', /OpenAI Saved.*answers OK \(gpt-4\.1-mini/.test(table) && /Groq Saved.*answers OK \(llama-3\.3-70b-versatile.*hearing OK \(whisper-large-v3/.test(table), table.slice(0, 400));
+  check('engine table shows OpenAI and Groq working', /OpenAI Saved.*answers OK \(gpt-4\.1-mini/.test(table) && /Groq Saved.*answers OK \(openai\/gpt-oss-120b.*hearing OK \(whisper-large-v3/.test(table), table.slice(0, 400));
   const keyInStorage = fs.readFileSync(path.join(userData, 'data', 'settings.json'), 'utf8');
   check('the pasted key is not stored in plain text', !keyInStorage.includes('sk-proj-e2e-test'));
   await shot(setup, '2-setup-settings.png');
