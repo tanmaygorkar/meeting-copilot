@@ -25,7 +25,7 @@ class Copilot extends EventEmitter {
     this.ai = ai;
     this.session = null;
     this.autoInFlight = 0;
-    this.pendingAuto = false;
+    this.autoQueue = []; // questions heard while answers were still being written
   }
 
   emitEvent(e) {
@@ -35,6 +35,7 @@ class Copilot extends EventEmitter {
   /* ---------- session ---------- */
 
   startSession() {
+    this.autoQueue = [];
     this.session = {
       id: newId(),
       startedAt: Date.now(),
@@ -125,10 +126,14 @@ class Copilot extends EventEmitter {
     this.emitBuffer();
 
     if (settings.answerMode === 'auto' && isLikelyQuestion(text, { names: [settings.userName] })) {
-      // When answers are still streaming, remember that a newer question is waiting and
-      // answer it (using the latest transcript) as soon as one finishes. Nothing is dropped.
-      if (this.autoInFlight >= MAX_PARALLEL_AUTO) { this.pendingAuto = true; return; }
-      this.answer({ kind: 'auto' });
+      // When answers are still being written, the question waits its turn (up to 3 wait) and is
+      // answered as soon as one finishes, in the order they were asked.
+      if (this.autoInFlight >= MAX_PARALLEL_AUTO) {
+        this.autoQueue.push(entry.id);
+        if (this.autoQueue.length > 3) this.autoQueue.shift();
+        return;
+      }
+      this.answer({ kind: 'auto', entryId: entry.id });
     }
   }
 
@@ -177,10 +182,17 @@ class Copilot extends EventEmitter {
     this.answer({ kind: 'screenshot', typedQuestion: String(note || '').trim(), image, thumb, origin });
   }
 
-  async answer({ kind, typedQuestion = '', image = null, thumb = null, origin = 'overlay', tag }) {
+  async answer({ kind, typedQuestion = '', image = null, thumb = null, origin = 'overlay', tag, entryId = null }) {
     const s = origin === 'overlay' ? this.session : null;
     const settings = this.store.getSettings();
-    const transcript = s ? s.transcript.slice(-TRANSCRIPT_WINDOW) : [];
+    // An automatic answer is about the line that was heard as a question, even if more was said since.
+    let end = s ? s.transcript.length : 0;
+    if (s && entryId) {
+      const i = s.transcript.findIndex((e) => e.id === entryId);
+      if (i >= 0) end = i + 1;
+    }
+    const windowSize = kind === 'screenshot' ? 4 : TRANSCRIPT_WINDOW;
+    const transcript = s ? s.transcript.slice(Math.max(0, end - windowSize), end) : [];
     const buffered = kind === 'forced' ? this.bufferEntries() : [];
     const focus = buffered.length ? buffered : transcript.slice(-2);
 
@@ -268,9 +280,9 @@ class Copilot extends EventEmitter {
       clearTimeout(timer);
       if (kind === 'auto') this.autoInFlight--;
       this.emitEvent({ type: 'busy', delta: -1, origin });
-      if (kind === 'auto' && this.pendingAuto && this.session) {
-        this.pendingAuto = false;
-        setImmediate(() => this.answer({ kind: 'auto' }));
+      if (kind === 'auto' && this.autoQueue.length && this.session) {
+        const waiting = this.autoQueue.shift();
+        setImmediate(() => this.answer({ kind: 'auto', entryId: waiting }));
       }
     }
   }

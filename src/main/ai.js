@@ -29,9 +29,9 @@ const ENGINES = {
     label: 'Google Gemini',
     detect: (k) => /^(AIza|AQ\.)/.test(k),
     // Google retires models for new accounts quickly; newer ones first, older ones for older accounts.
-    chat: ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
-    vision: ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash'],
-    stt: ['gemini-3.5-transcribe', 'gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash']
+    chat: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash'],
+    vision: ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-2.5-flash'],
+    stt: ['gemini-3.5-transcribe', 'gemini-3.5-flash-lite', 'gemini-2.5-flash']
   },
   anthropic: {
     label: 'Anthropic Claude',
@@ -42,11 +42,12 @@ const ENGINES = {
   }
 };
 
-/* Automatic order. Hearing: best accuracy first. Answers: fast and accurate first. */
+/* Automatic order, from measured tests (December 2026): Groq starts answering in about half a second,
+   Gemini took 5 to 15 seconds. Hearing: most accurate first. Screenshots: strongest reader first. */
 const ORDER = {
   stt: ['openai', 'groq', 'gemini'],
-  chat: ['openai', 'gemini', 'anthropic', 'groq'],
-  vision: ['openai', 'gemini', 'anthropic', 'groq']
+  chat: ['groq', 'openai', 'gemini', 'anthropic'],
+  vision: ['openai', 'groq', 'gemini', 'anthropic']
 };
 
 function detectEngine(key) {
@@ -55,8 +56,25 @@ function detectEngine(key) {
 }
 
 const SKIP_MODEL = new Set(['model', 'vision', 'bad_request']); // try the next model of the same service
-const ACCOUNT = new Set(['auth', 'quota']); // the key or the account is the problem, not the model
+const ACCOUNT = new Set(['auth', 'quota', 'too_large']); // the key, the plan or the account is the problem, not the model
 const COOLDOWN_MS = 10 * 60 * 1000; // a service with an account problem waits at the back of the line this long
+// A live answer cannot wait on one slow service: if no words arrive by then, the next service is tried.
+const FIRST_WORDS_MS = { chat: 12000, vision: 15000 };
+// How long the first service has to start answering before the next one is asked as well.
+const HEDGE_MS = { chat: 4000, vision: 6000 };
+const STT_ATTEMPT_MS = 10000; // one service may take this long to turn speech into text
+
+/** A signal that fires when the caller gives up or when ms pass, whichever is first. */
+function attemptSignal(outer, ms) {
+  const c = new AbortController();
+  const timer = setTimeout(() => c.abort(new P.ApiError('no answer in time', { kind: 'slow' })), ms);
+  const onOuter = () => c.abort(outer.reason);
+  if (outer) {
+    if (outer.aborted) c.abort(outer.reason);
+    else outer.addEventListener('abort', onOuter, { once: true });
+  }
+  return { signal: c.signal, started: () => clearTimeout(timer), done: () => { clearTimeout(timer); if (outer) outer.removeEventListener('abort', onOuter); } };
+}
 
 /* When every listed model is gone (services retire models often), the service's own model list
    is searched for one that fits the job. Higher score is tried first. */
@@ -188,60 +206,120 @@ class AI {
     const engines = this.order(job, s);
     if (!engines.length) {
       throw new P.ApiError(images.length
-        ? 'Reading screenshots needs an OpenAI, Gemini or Claude key. Add one in Settings.'
+        ? 'Reading screenshots needs an OpenAI, Gemini, Groq or Claude key. Add one in Settings.'
         : 'Add an AI key in Settings (OpenAI, Gemini, Claude or Groq).', { kind: 'auth' });
     }
     const errors = [];
-    for (const engine of engines) {
-      const key = s.keys[engine];
-      const endpoints = engine === 'gemini' ? this.geminiEndpoints(key, s) : [null];
-      let nextEngine = false;
-      let accountError = null;
-      let lastKind = '';
-      for (const endpoint of endpoints) {
-        let nextEndpoint = false;
-        const tried = new Set();
-        const list = this.models(engine, job, s);
-        let discovered = false;
-        for (let i = 0; i < list.length; i++) {
-          const model = list[i];
-          tried.add(model);
-          let started = false;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              for await (const piece of this.chatOnce(engine, model, key, { systemBlocks, user, images, maxTokens, signal, endpoint })) {
-                started = true;
-                yield piece;
-              }
-              if (!started) throw new P.ApiError(`${ENGINES[engine].label}: empty answer`, { kind: 'server' });
-              this.remember(engine, job, model, endpoint ? { 'gemini:endpoint': endpoint } : {});
-              delete this.down[`${engine}:${job}`];
-              return;
-            } catch (e) {
-              if (started || (signal && signal.aborted)) throw e;
-              if (RETRY_SAME.has(e.kind) && attempt === 0) { await new Promise((r) => setTimeout(r, 600)); continue; }
-              errors.push(shortError(engine, model, e));
-              lastKind = e.kind;
-              if (SKIP_MODEL.has(e.kind)) break; // next model
-              if (engine === 'gemini' && e.kind === 'auth') nextEndpoint = true; // other Gemini endpoint
-              else nextEngine = true;
-              if (ACCOUNT.has(e.kind)) accountError = e;
-              break;
-            }
-          }
-          if (nextEngine || nextEndpoint) break;
-          if (i === list.length - 1 && !discovered) {
-            discovered = true;
-            list.push(...await this.discover(engine, job, key, endpoint, tried));
-          }
-        }
-        if (nextEngine) break;
+    const running = [];
+    let next = 0;
+    const start = () => {
+      if (next >= engines.length) return;
+      const engine = engines[next++];
+      const ctrl = new AbortController();
+      const onOuter = () => ctrl.abort(signal.reason);
+      if (signal) { if (signal.aborted) ctrl.abort(signal.reason); else signal.addEventListener('abort', onOuter, { once: true }); }
+      const gen = this.engineStream(engine, job, { systemBlocks, user, images, maxTokens, signal: ctrl.signal }, s, errors);
+      const r = { engine, gen, ctrl, unlink: () => signal && signal.removeEventListener('abort', onOuter) };
+      r.next = gen.next().then((v) => ({ r, v }), (e) => ({ r, e }));
+      running.push(r);
+    };
+    const stop = (r) => { r.ctrl.abort(); r.unlink(); r.gen.return().catch(() => {}); };
+
+    // The first service gets a head start. If it has not started answering by then, the next one is
+    // asked as well, and whichever starts first gives the answer; the other is cancelled.
+    start();
+    while (running.length) {
+      let timer = null;
+      const waits = running.map((r) => r.next);
+      if (next < engines.length) waits.push(new Promise((res) => { timer = setTimeout(() => res({ hedge: true }), HEDGE_MS[job]); }));
+      const out = await Promise.race(waits);
+      clearTimeout(timer);
+      if (out.hedge) { start(); continue; }
+      const { r, v, e } = out;
+      running.splice(running.indexOf(r), 1);
+      if (e || v.done) {
+        r.unlink();
+        if (e && signal && signal.aborted) { running.forEach(stop); throw e; }
+        if (!running.length) start(); // lost a candidate: ask the next service now
+        continue;
       }
-      // Nothing on this service worked: let the others go first for a while (briefly for a passing glitch).
-      this.setDown(engine, job, key, accountError ? accountError.message : 'no model worked',
-        accountError || SKIP_MODEL.has(lastKind) ? COOLDOWN_MS : 60 * 1000);
+      running.forEach(stop);
+      running.length = 0;
+      let finished = false;
+      try {
+        yield v.value;
+        for (;;) {
+          const n = await r.gen.next();
+          if (n.done) break;
+          yield n.value;
+        }
+        finished = true;
+      } finally {
+        if (!finished) stop(r); // the caller stopped reading: close the connection
+        else r.unlink();
+      }
+      return;
     }
     throw new P.ApiError(`Every AI service failed. ${errors.slice(0, 4).join(' | ')}`, { kind: 'all_failed' });
+  }
+
+  /** One service: its endpoints and models in turn. Yields the answer; throws if nothing on it works. */
+  async *engineStream(engine, job, { systemBlocks, user, images, maxTokens, signal }, s, errors) {
+    const key = s.keys[engine];
+    const endpoints = engine === 'gemini' ? this.geminiEndpoints(key, s) : [null];
+    let nextEngine = false;
+    let accountError = null;
+    let lastKind = '';
+    for (const endpoint of endpoints) {
+      let nextEndpoint = false;
+      const tried = new Set();
+      const list = this.models(engine, job, s);
+      let discovered = false;
+      for (let i = 0; i < list.length; i++) {
+        const model = list[i];
+        tried.add(model);
+        let started = false;
+        for (let attempt = 0; attempt < 2; attempt++) {
+          const att = attemptSignal(signal, FIRST_WORDS_MS[job]);
+          try {
+            for await (const piece of this.chatOnce(engine, model, key, { systemBlocks, user, images, maxTokens, signal: att.signal, endpoint })) {
+              if (!started) att.started();
+              started = true;
+              yield piece;
+            }
+            if (!started) throw new P.ApiError(`${ENGINES[engine].label}: empty answer`, { kind: 'server' });
+            this.remember(engine, job, model, endpoint ? { 'gemini:endpoint': endpoint } : {});
+            delete this.down[`${engine}:${job}`];
+            return;
+          } catch (err) {
+            const slow = !started && att.signal.aborted && !(signal && signal.aborted);
+            const e = slow ? new P.ApiError(`${ENGINES[engine].label}: no answer within ${FIRST_WORDS_MS[job] / 1000} s`, { kind: 'slow' }) : err;
+            if (started || (signal && signal.aborted)) throw e;
+            if (slow) { errors.push(shortError(engine, model, e)); lastKind = 'slow'; nextEngine = true; break; }
+            if (RETRY_SAME.has(e.kind) && attempt === 0) { await new Promise((res) => setTimeout(res, 600)); continue; }
+            errors.push(shortError(engine, model, e));
+            lastKind = e.kind;
+            if (SKIP_MODEL.has(e.kind)) break; // next model
+            if (engine === 'gemini' && e.kind === 'auth') nextEndpoint = true; // other Gemini endpoint
+            else nextEngine = true;
+            if (ACCOUNT.has(e.kind)) accountError = e;
+            break;
+          } finally {
+            att.done();
+          }
+        }
+        if (nextEngine || nextEndpoint) break;
+        if (i === list.length - 1 && !discovered) {
+          discovered = true;
+          list.push(...await this.discover(engine, job, key, endpoint, tried));
+        }
+      }
+      if (nextEngine) break;
+    }
+    // Nothing on this service worked: let the others go first for a while (briefly for a passing glitch).
+    this.setDown(engine, job, key, accountError ? accountError.message : lastKind === 'slow' ? 'too slow' : 'no model worked',
+      accountError || SKIP_MODEL.has(lastKind) || lastKind === 'slow' ? COOLDOWN_MS : 60 * 1000);
+    throw new P.ApiError(`${ENGINES[engine].label} failed`, { kind: 'engine_failed' });
   }
 
   /** Collects a whole (short) answer. */
@@ -275,14 +353,19 @@ class AI {
           try {
             let text;
             for (;;) {
+              const att = attemptSignal(signal, STT_ATTEMPT_MS);
               try {
                 text = engine === 'gemini'
-                  ? await P.geminiTranscribe({ endpoint, apiKey: key, model, wav, language: s.language, prompt, fetchImpl: this.fetchImpl, signal })
-                  : await P.openaiTranscribe({ baseUrl: ENGINES[engine].baseUrl, apiKey: key, model, language: s.language, prompt, wav, fetchImpl: this.fetchImpl, signal, label: ENGINES[engine].label });
+                  ? await P.geminiTranscribe({ endpoint, apiKey: key, model, wav, language: s.language, prompt, fetchImpl: this.fetchImpl, signal: att.signal })
+                  : await P.openaiTranscribe({ baseUrl: ENGINES[engine].baseUrl, apiKey: key, model, language: s.language, prompt, wav, fetchImpl: this.fetchImpl, signal: att.signal, label: ENGINES[engine].label });
                 break;
-              } catch (e) {
-                if (!retried && RETRY_SAME.has(e.kind) && !(signal && signal.aborted)) { retried = true; await new Promise((r) => setTimeout(r, 500)); continue; }
+              } catch (err) {
+                const slow = att.signal.aborted && !(signal && signal.aborted);
+                const e = slow ? new P.ApiError(`${ENGINES[engine].label}: no text within ${STT_ATTEMPT_MS / 1000} s`, { kind: 'slow' }) : err;
+                if (!slow && !retried && RETRY_SAME.has(e.kind) && !(signal && signal.aborted)) { retried = true; await new Promise((r) => setTimeout(r, 500)); continue; }
                 throw e;
+              } finally {
+                att.done();
               }
             }
             this.remember(engine, 'stt', model, endpoint ? { 'gemini:endpoint': endpoint } : {});
@@ -306,8 +389,8 @@ class AI {
         }
         if (nextEngine) break;
       }
-      this.setDown(engine, 'stt', key, accountError ? accountError.message : 'no model worked',
-        accountError || SKIP_MODEL.has(lastKind) ? COOLDOWN_MS : 60 * 1000);
+      this.setDown(engine, 'stt', key, accountError ? accountError.message : lastKind === 'slow' ? 'too slow' : 'no model worked',
+        accountError || SKIP_MODEL.has(lastKind) || lastKind === 'slow' ? COOLDOWN_MS : 60 * 1000);
     }
     throw new P.ApiError(`Speech to text failed. ${errors.slice(0, 4).join(' | ')}`, { kind: 'all_failed' });
   }
@@ -349,4 +432,4 @@ class AI {
   }
 }
 
-module.exports = { AI, ENGINES, ORDER, detectEngine };
+module.exports = { AI, ENGINES, ORDER, FIRST_WORDS_MS, HEDGE_MS, detectEngine };

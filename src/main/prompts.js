@@ -39,11 +39,11 @@ function decisionRule(who, kind) {
     case 'typed':
       return `${who} typed the question below. Always answer it.`;
     case 'screenshot':
-      return `${who} attached a screenshot of their screen. If it shows a question, task, problem, code, diagram, table or data, answer or explain it. Always answer.`;
+      return `${who} attached a screenshot of their screen. The screenshot is the subject: explain what it shows, and if it contains a question, task, problem, code, query, diagram, table or data, answer or explain that. The transcript is only background; never answer an earlier spoken question instead of the screenshot. Always answer.`;
     case 'forced':
       return `${who} asked for help right now, so always answer. Answer the most recent question in the transcript. If there is no clear question, give useful talking points about what is being discussed in the last few lines.`;
     default:
-      return `Read the latest lines of the transcript. If the most recent speaker is asking ${who} a question, or asking for an explanation, opinion, example, clarification or confirmation, answer it. Otherwise (small talk, statements, instructions, or a question already answered earlier in this transcript) reply with exactly NO_ANSWER and nothing else.`;
+      return `Read the latest lines of the transcript. If the most recent speaker is asking ${who} a question, or asking for an explanation, opinion, example, clarification or confirmation, answer it. Otherwise reply with exactly NO_ANSWER and nothing else. NO_ANSWER is right for greetings, sound and screen checks ("can you hear me", "is my screen visible", "am I audible"), small talk, thanks, scheduling, statements, instructions, questions meant for someone else, and questions already answered earlier in this transcript.`;
   }
 }
 
@@ -75,7 +75,7 @@ function buildPrompt({ ctx, transcript = [], kind = 'auto', typedQuestion = '', 
     );
   }
   if (typedQuestion) parts.push((kind === 'screenshot' ? 'WHAT TO FOCUS ON: ' : 'TYPED QUESTION: ') + typedQuestion);
-  parts.push('Answer now.');
+  parts.push(kind === 'screenshot' ? 'Now explain or answer what is on the screenshot.' : 'Answer now.');
   return { systemBlocks: blocks, user: parts.join('\n\n') };
 }
 
