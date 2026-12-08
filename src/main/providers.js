@@ -88,6 +88,8 @@ async function* openaiChat({ baseUrl, apiKey, model, system, user, images = [], 
     body: JSON.stringify({
       model,
       stream: true,
+      // gpt-oss thinks before answering; keep that short so live answers stay fast.
+      ...(/gpt-oss/.test(model) ? { reasoning_effort: 'low' } : {}),
       messages: [
         { role: 'system', content: system },
         {
@@ -167,10 +169,19 @@ function geminiHeaders(endpoint, apiKey) {
   return h;
 }
 
-function geminiBody({ model, system, parts, maxTokens }) {
+function geminiVersion(model) {
+  return parseFloat((String(model).match(/gemini-(\d+(\.\d+)?)/) || [])[1]) || 0;
+}
+
+function geminiBody({ model, system, parts, maxTokens, thinking = true }) {
   const generationConfig = { maxOutputTokens: maxTokens || 800 };
-  // Flash models think before answering by default; switch that off for live answers.
-  if (/flash/i.test(model) && !/2\.0|1\.5/.test(model)) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  // Flash models think before answering by default; keep that to a minimum for live answers.
+  // Gemini 3 and later take a thinking level, Gemini 2.5 a thinking budget.
+  if (thinking && /flash|transcribe/i.test(model)) {
+    const v = geminiVersion(model);
+    if (v >= 3) generationConfig.thinkingConfig = { thinkingLevel: 'minimal' };
+    else if (v >= 2.5) generationConfig.thinkingConfig = { thinkingBudget: 0 };
+  }
   return {
     ...(system ? { systemInstruction: { parts: [{ text: system }] } } : {}),
     contents: [{ role: 'user', parts }],
@@ -183,14 +194,20 @@ function geminiText(j) {
   return parts.filter((p) => p.text && !p.thought).map((p) => p.text).join('');
 }
 
+/** Sends a Gemini request; if the model does not accept the thinking setting, sends it again without. */
+async function geminiSend(fetchImpl, endpoint, model, apiKey, stream, bodyArgs, signal, label) {
+  const init = (thinking) => ({ method: 'POST', headers: geminiHeaders(endpoint, apiKey), body: JSON.stringify(geminiBody({ model, ...bodyArgs, thinking })), signal });
+  try {
+    return await send(fetchImpl, geminiUrl(endpoint, model, apiKey, stream), init(true), label);
+  } catch (e) {
+    if (e.status === 400 && /thinking/i.test(e.message)) return send(fetchImpl, geminiUrl(endpoint, model, apiKey, stream), init(false), label);
+    throw e;
+  }
+}
+
 async function* geminiChat({ endpoint, apiKey, model, system, user, images = [], maxTokens = 800, fetchImpl = fetch, signal, label = 'Gemini' }) {
   const parts = [{ text: user }, ...images.map((im) => ({ inlineData: { mimeType: im.mediaType, data: im.data } }))];
-  const res = await send(fetchImpl, geminiUrl(endpoint, model, apiKey, true), {
-    method: 'POST',
-    headers: geminiHeaders(endpoint, apiKey),
-    body: JSON.stringify(geminiBody({ model, system, parts, maxTokens })),
-    signal
-  }, label);
+  const res = await geminiSend(fetchImpl, endpoint, model, apiKey, true, { system, parts, maxTokens }, signal, label);
   for await (const ev of parseSSE(res.body)) {
     let j;
     try { j = JSON.parse(ev.data); } catch (_) { continue; }
@@ -204,12 +221,8 @@ async function geminiTranscribe({ endpoint, apiKey, model, wav, language = 'en',
   const instruction = `Transcribe the speech in this audio exactly, in ${({ en: 'English', hi: 'Hindi' })[language || 'en'] || language}. ` +
     'Output only the spoken words with normal punctuation. If nobody speaks, output nothing.' +
     (prompt ? ` Words that may appear: ${prompt.slice(0, 400)}` : '');
-  const res = await send(fetchImpl, geminiUrl(endpoint, model, apiKey, false), {
-    method: 'POST',
-    headers: geminiHeaders(endpoint, apiKey),
-    body: JSON.stringify(geminiBody({ model, parts: [{ text: instruction }, { inlineData: { mimeType: 'audio/wav', data: Buffer.from(wav).toString('base64') } }], maxTokens: 400 })),
-    signal
-  }, label);
+  const res = await geminiSend(fetchImpl, endpoint, model, apiKey, false,
+    { parts: [{ text: instruction }, { inlineData: { mimeType: 'audio/wav', data: Buffer.from(wav).toString('base64') } }], maxTokens: 400 }, signal, label);
   return geminiText(await res.json()).trim();
 }
 

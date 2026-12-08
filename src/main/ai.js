@@ -21,16 +21,17 @@ const ENGINES = {
     label: 'Groq',
     detect: (k) => /^gsk_/.test(k),
     baseUrl: 'https://api.groq.com/openai/v1',
-    chat: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'llama-3.1-8b-instant'],
-    vision: ['meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct'],
+    chat: ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile'],
+    vision: ['qwen/qwen3.8-27b', 'meta-llama/llama-4-scout-17b-16e-instruct', 'meta-llama/llama-4-maverick-17b-128e-instruct'],
     stt: ['whisper-large-v3', 'whisper-large-v3-turbo']
   },
   gemini: {
     label: 'Google Gemini',
     detect: (k) => /^(AIza|AQ\.)/.test(k),
-    chat: ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash', 'gemini-2.5-flash-lite'],
-    vision: ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash'],
-    stt: ['gemini-2.5-flash', 'gemini-flash-latest', 'gemini-2.0-flash']
+    // Google retires models for new accounts quickly; newer ones first, older ones for older accounts.
+    chat: ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-2.5-flash'],
+    vision: ['gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash'],
+    stt: ['gemini-3.5-transcribe', 'gemini-3.5-flash', 'gemini-3.8-flash', 'gemini-2.5-flash']
   },
   anthropic: {
     label: 'Anthropic Claude',
@@ -54,6 +55,28 @@ function detectEngine(key) {
 }
 
 const SKIP_MODEL = new Set(['model', 'vision', 'bad_request']); // try the next model of the same service
+const ACCOUNT = new Set(['auth', 'quota']); // the key or the account is the problem, not the model
+const COOLDOWN_MS = 10 * 60 * 1000; // a service with an account problem waits at the back of the line this long
+
+/* When every listed model is gone (services retire models often), the service's own model list
+   is searched for one that fits the job. Higher score is tried first. */
+const DISCOVER = {
+  openai: {
+    chat: { ok: /^(gpt-|o\d)/, no: /audio|realtime|transcribe|tts|search|image|instruct|codex|nano|\d{4}-\d\d-\d\d/, score: (m) => (/mini/.test(m) ? 2 : 0) + (/^gpt-4\.1|^gpt-5/.test(m) ? 1 : 0) },
+    stt: { ok: /transcribe|whisper/, no: /diarize|realtime|\d{4}-\d\d-\d\d/, score: (m) => (/^gpt-4o-transcribe$/.test(m) ? 2 : /transcribe/.test(m) ? 1 : 0) }
+  },
+  groq: {
+    chat: { ok: /./, no: /whisper|guard|tts|orpheus|playai|safeguard|compound|distil/, score: (m) => (/120b|70b|maverick|kimi|qwen3-32b/.test(m) ? 2 : 0) + (/gpt-oss|llama|qwen|kimi/.test(m) ? 1 : 0) },
+    vision: { ok: /scout|maverick|vision|llama-4|-vl|vl-/i, no: /guard/, score: (m) => (/maverick/.test(m) ? 1 : 0) },
+    stt: { ok: /whisper/, no: /distil/, score: (m) => (/turbo/.test(m) ? 0 : 1) }
+  },
+  gemini: {
+    chat: { ok: /^gemini-.*flash/, no: /tts|image|audio|live|embedding|exp|preview-\d\d-\d\d/, score: (m) => (/lite/.test(m) ? 0 : 2) + (parseFloat((m.match(/gemini-(\d+(\.\d+)?)/) || [])[1]) || 0) / 10 },
+    stt: { ok: /^gemini-.*flash/, no: /tts|image|live|embedding|exp/, score: (m) => (/lite/.test(m) ? 0 : 2) + (parseFloat((m.match(/gemini-(\d+(\.\d+)?)/) || [])[1]) || 0) / 10 }
+  },
+  anthropic: { chat: { ok: /^claude-/, no: /^$/, score: (m) => (/haiku/.test(m) ? 2 : /sonnet/.test(m) ? 1 : 0) } }
+};
+const discoverRule = (engine, job) => (DISCOVER[engine] || {})[job] || (job === 'vision' && engine !== 'groq' ? (DISCOVER[engine] || {}).chat : null);
 const RETRY_SAME = new Set(['rate', 'server']); // retry once, then move on
 
 function shortError(engine, model, e) {
@@ -69,6 +92,39 @@ class AI {
     this.store = store;
     this.fetchImpl = fetchImpl;
     this.last = {};
+    this.down = {}; // `${engine}:${job}` -> { until, reason, key }
+    this.lists = {}; // model lists fetched from each service
+  }
+
+  /* ---------- services with account problems wait at the back of the line ---------- */
+
+  isDown(engine, job, key) {
+    const d = this.down[`${engine}:${job}`];
+    return Boolean(d && d.until > Date.now() && d.key === String(key).slice(-8));
+  }
+
+  setDown(engine, job, key, reason, ms = COOLDOWN_MS) {
+    this.down[`${engine}:${job}`] = { until: Date.now() + ms, reason, key: String(key).slice(-8) };
+  }
+
+  /** Model names the service itself offers for this job, best first, skipping ones already tried. */
+  async discover(engine, job, key, endpoint, tried) {
+    const rule = discoverRule(engine, job);
+    if (!rule || engine === 'anthropic') return [];
+    const id = `${engine}:${endpoint || ''}:${String(key).slice(-8)}`;
+    if (!this.lists[id]) {
+      try {
+        this.lists[id] = engine === 'gemini'
+          ? await P.geminiListModels({ endpoint, apiKey: key, fetchImpl: this.fetchImpl })
+          : await P.openaiListModels({ baseUrl: ENGINES[engine].baseUrl, apiKey: key, fetchImpl: this.fetchImpl });
+      } catch (_) {
+        this.lists[id] = [];
+      }
+    }
+    return this.lists[id]
+      .filter((m) => rule.ok.test(m) && !rule.no.test(m) && !tried.has(m))
+      .sort((a, b) => rule.score(b) - rule.score(a))
+      .slice(0, 4);
   }
 
   settings() {
@@ -78,9 +134,11 @@ class AI {
   /** Services with a key, in the order to try for a job. */
   order(job, s = this.settings()) {
     const chosen = (s.engines || {})[job === 'vision' ? 'answers' : job === 'chat' ? 'answers' : 'stt'];
-    const base = ORDER[job].filter((id) => s.keys && s.keys[id] && ENGINES[id][job].length);
-    if (chosen && chosen !== 'auto' && base.includes(chosen)) return [chosen, ...base.filter((x) => x !== chosen)];
-    return base;
+    let base = ORDER[job].filter((id) => s.keys && s.keys[id] && ENGINES[id][job].length);
+    if (chosen && chosen !== 'auto' && base.includes(chosen)) base = [chosen, ...base.filter((x) => x !== chosen)];
+    // Services that just failed because of the account are still tried, but last.
+    const down = base.filter((id) => this.isDown(id, job, s.keys[id]));
+    return [...base.filter((id) => !down.includes(id)), ...down];
   }
 
   /** Models to try for a service and job: your override, the last one that worked, then defaults. */
@@ -92,7 +150,7 @@ class AI {
 
   geminiEndpoints(key, s = this.settings()) {
     const remembered = (s.resolved || {})['gemini:endpoint'];
-    const pref = /^AQ\./.test(key) ? ['vertex', 'studio'] : ['studio', 'vertex'];
+    const pref = ['studio', 'vertex']; // AI Studio keys (AIza or the newer AQ.) are the common case
     return [...new Set([remembered, ...pref].filter(Boolean))];
   }
 
@@ -138,9 +196,16 @@ class AI {
       const key = s.keys[engine];
       const endpoints = engine === 'gemini' ? this.geminiEndpoints(key, s) : [null];
       let nextEngine = false;
+      let accountError = null;
+      let lastKind = '';
       for (const endpoint of endpoints) {
         let nextEndpoint = false;
-        for (const model of this.models(engine, job, s)) {
+        const tried = new Set();
+        const list = this.models(engine, job, s);
+        let discovered = false;
+        for (let i = 0; i < list.length; i++) {
+          const model = list[i];
+          tried.add(model);
           let started = false;
           for (let attempt = 0; attempt < 2; attempt++) {
             try {
@@ -150,21 +215,31 @@ class AI {
               }
               if (!started) throw new P.ApiError(`${ENGINES[engine].label}: empty answer`, { kind: 'server' });
               this.remember(engine, job, model, endpoint ? { 'gemini:endpoint': endpoint } : {});
+              delete this.down[`${engine}:${job}`];
               return;
             } catch (e) {
               if (started || (signal && signal.aborted)) throw e;
               if (RETRY_SAME.has(e.kind) && attempt === 0) { await new Promise((r) => setTimeout(r, 600)); continue; }
               errors.push(shortError(engine, model, e));
+              lastKind = e.kind;
               if (SKIP_MODEL.has(e.kind)) break; // next model
               if (engine === 'gemini' && e.kind === 'auth') nextEndpoint = true; // other Gemini endpoint
               else nextEngine = true;
+              if (ACCOUNT.has(e.kind)) accountError = e;
               break;
             }
           }
           if (nextEngine || nextEndpoint) break;
+          if (i === list.length - 1 && !discovered) {
+            discovered = true;
+            list.push(...await this.discover(engine, job, key, endpoint, tried));
+          }
         }
         if (nextEngine) break;
       }
+      // Nothing on this service worked: let the others go first for a while (briefly for a passing glitch).
+      this.setDown(engine, job, key, accountError ? accountError.message : 'no model worked',
+        accountError || SKIP_MODEL.has(lastKind) ? COOLDOWN_MS : 60 * 1000);
     }
     throw new P.ApiError(`Every AI service failed. ${errors.slice(0, 4).join(' | ')}`, { kind: 'all_failed' });
   }
@@ -187,28 +262,52 @@ class AI {
       const key = s.keys[engine];
       const endpoints = engine === 'gemini' ? this.geminiEndpoints(key, s) : [null];
       let nextEngine = false;
+      let accountError = null;
+      let lastKind = '';
       for (const endpoint of endpoints) {
-        let nextEndpoint = false;
-        for (const model of this.models(engine, 'stt', s)) {
+        const tried = new Set();
+        const list = this.models(engine, 'stt', s);
+        let discovered = false;
+        for (let i = 0; i < list.length; i++) {
+          const model = list[i];
+          tried.add(model);
+          let retried = false;
           try {
-            const text = engine === 'gemini'
-              ? await P.geminiTranscribe({ endpoint, apiKey: key, model, wav, language: s.language, prompt, fetchImpl: this.fetchImpl, signal })
-              : await P.openaiTranscribe({ baseUrl: ENGINES[engine].baseUrl, apiKey: key, model, language: s.language, prompt, wav, fetchImpl: this.fetchImpl, signal, label: ENGINES[engine].label });
+            let text;
+            for (;;) {
+              try {
+                text = engine === 'gemini'
+                  ? await P.geminiTranscribe({ endpoint, apiKey: key, model, wav, language: s.language, prompt, fetchImpl: this.fetchImpl, signal })
+                  : await P.openaiTranscribe({ baseUrl: ENGINES[engine].baseUrl, apiKey: key, model, language: s.language, prompt, wav, fetchImpl: this.fetchImpl, signal, label: ENGINES[engine].label });
+                break;
+              } catch (e) {
+                if (!retried && RETRY_SAME.has(e.kind) && !(signal && signal.aborted)) { retried = true; await new Promise((r) => setTimeout(r, 500)); continue; }
+                throw e;
+              }
+            }
             this.remember(engine, 'stt', model, endpoint ? { 'gemini:endpoint': endpoint } : {});
+            delete this.down[`${engine}:stt`];
             return text;
           } catch (e) {
             if (signal && signal.aborted) throw e;
             errors.push(shortError(engine, model, e));
-            if (SKIP_MODEL.has(e.kind)) continue;
-            if (engine === 'gemini' && e.kind === 'auth') nextEndpoint = true;
-            else nextEngine = true;
+            lastKind = e.kind;
+            if (SKIP_MODEL.has(e.kind)) {
+              if (i === list.length - 1 && !discovered) {
+                discovered = true;
+                list.push(...await this.discover(engine, 'stt', key, endpoint, tried));
+              }
+              continue;
+            }
+            if (ACCOUNT.has(e.kind)) accountError = e;
+            if (!(engine === 'gemini' && e.kind === 'auth')) nextEngine = true;
             break;
           }
         }
         if (nextEngine) break;
-        // otherwise (all models refused or this Gemini endpoint refused the key) try the other endpoint
-        void nextEndpoint;
       }
+      this.setDown(engine, 'stt', key, accountError ? accountError.message : 'no model worked',
+        accountError || SKIP_MODEL.has(lastKind) ? COOLDOWN_MS : 60 * 1000);
     }
     throw new P.ApiError(`Speech to text failed. ${errors.slice(0, 4).join(' | ')}`, { kind: 'all_failed' });
   }
