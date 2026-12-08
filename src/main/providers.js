@@ -21,7 +21,9 @@ function classify(status, detail) {
   const d = String(detail || '');
   if (status === 401 || status === 403) return 'auth';
   // Too much text for this plan (Groq's free plan limits tokens per request and per minute).
-  if (status === 413 || /request too large|tokens per minute|\bTPM\b|context length|context window|maximum context|too many tokens/i.test(d)) return 'too_large';
+  // One request with more text than the plan allows. ("Rate limit reached ... tokens per minute" is a
+  // short wait, not this.)
+  if (status === 413 || /request too large|context length|context window|maximum context|too many tokens/i.test(d)) return 'too_large';
   if (status === 429) return /quota|billing|credit|insufficient/i.test(d) ? 'quota' : 'rate';
   if (status === 404) return 'model';
   if (status >= 500) return 'server';
