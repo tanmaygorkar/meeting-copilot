@@ -11,7 +11,7 @@ const { isLikelyQuestion, isNoise, extractQuestion } = require('../src/main/ques
 const { pcm16ToWav, buildMultipart } = require('../src/main/audio-utils');
 const { parseSSE } = require('../src/main/sse');
 const providers = require('../src/main/providers');
-const { AI, ENGINES, detectEngine } = require('../src/main/ai');
+const { AI, ENGINES, FIRST_WORDS_MS, HEDGE_MS, detectEngine } = require('../src/main/ai');
 const { Store } = require('../src/main/store');
 const { Copilot } = require('../src/main/copilot');
 const { buildPrompt } = require('../src/main/prompts');
@@ -287,6 +287,8 @@ test('providers: errors are sorted so the right fallback happens', () => {
   assert.strictEqual(k(429, 'Rate limit reached'), 'rate');
   assert.strictEqual(k(503, 'overloaded'), 'server');
   assert.strictEqual(k(400, 'image_url is only supported by certain models'), 'vision');
+  assert.strictEqual(k(413, 'Request too large for model openai/gpt-oss-120b on tokens per minute (TPM): Limit 8000, Requested 21000'), 'too_large');
+  assert.strictEqual(k(429, 'Request too large for model `openai/gpt-oss-120b` in organization on tokens per minute (TPM)'), 'too_large');
 });
 
 /* ---------------- engine selection and fallback ---------------- */
@@ -316,7 +318,8 @@ test('engines: automatic order and a chosen engine', () => {
   const all = { openai: 'sk-1', groq: 'gsk_1', gemini: 'AQ.1', anthropic: '' };
   const ai = new AI({ store: memStore(all), fetchImpl: fakeFetch(() => ({})) });
   assert.deepStrictEqual(ai.order('stt'), ['openai', 'groq', 'gemini']);
-  assert.deepStrictEqual(ai.order('chat'), ['openai', 'gemini', 'groq']);
+  assert.deepStrictEqual(ai.order('chat'), ['groq', 'openai', 'gemini'], 'fastest first for answers');
+  assert.deepStrictEqual(ai.order('vision'), ['openai', 'groq', 'gemini']);
   const chosen = new AI({ store: memStore(all, { engines: { stt: 'groq', answers: 'gemini' } }), fetchImpl: fakeFetch(() => ({})) });
   assert.deepStrictEqual(chosen.order('stt'), ['groq', 'openai', 'gemini']);
   assert.deepStrictEqual(chosen.order('vision'), ['gemini', 'openai', 'groq']);
@@ -350,10 +353,10 @@ test('engines: missing model, bad key, no credit and outages all fall through to
     if (url.includes('aiplatform.googleapis.com')) return { sse: gemSSE('From ', 'Gemini') };
     return { status: 500, body: {} };
   });
-  const store = memStore({ openai: 'sk-1', gemini: 'AQ.1', groq: 'gsk_1' });
+  const store = memStore({ openai: 'sk-1', gemini: 'AQ.1' });
   const ai = new AI({ store, fetchImpl: f });
   assert.strictEqual(await ask(ai), 'From Gemini');
-  assert.deepStrictEqual(ai.last.chat, { engine: 'gemini', model: 'gemini-3.5-flash', label: 'Google Gemini' });
+  assert.deepStrictEqual(ai.last.chat, { engine: 'gemini', model: 'gemini-3.5-flash-lite', label: 'Google Gemini' });
   assert.strictEqual(store.peek().resolved['gemini:endpoint'], 'vertex', 'the Gemini endpoint that worked is remembered');
   const tried = f.calls.map((c) => c.url.split('/')[2]);
   assert.deepStrictEqual(tried, ['api.openai.com', 'api.openai.com', 'generativelanguage.googleapis.com', 'aiplatform.googleapis.com']);
@@ -419,7 +422,7 @@ test('engines: a service with no credit is set aside, so the next questions go s
   const f = fakeFetch((url) => (url.includes('openai.com')
     ? { status: 429, body: { error: { message: 'You have no credits remaining. Add credits to continue using the API' } } }
     : { sse: oaiSSE('From Groq') }));
-  const store = memStore({ openai: 'sk-1', groq: 'gsk_1' });
+  const store = memStore({ openai: 'sk-1', groq: 'gsk_1' }, { engines: { stt: 'auto', answers: 'openai' } });
   const ai = new AI({ store, fetchImpl: f });
   assert.strictEqual(await ask(ai), 'From Groq');
   const first = f.calls.filter((c) => c.url.includes('openai.com')).length;
@@ -429,7 +432,7 @@ test('engines: a service with no credit is set aside, so the next questions go s
   assert(f.calls.every((c) => c.url.includes('groq.com')), 'OpenAI waits at the back of the line');
   assert.deepStrictEqual(ai.order('chat'), ['groq', 'openai']);
   // a new OpenAI key is tried first again at once
-  const s2 = memStore({ openai: 'sk-new', groq: 'gsk_1' });
+  const s2 = memStore({ openai: 'sk-new', groq: 'gsk_1' }, { engines: { stt: 'auto', answers: 'openai' } });
   ai.store = s2;
   assert.deepStrictEqual(ai.order('chat'), ['openai', 'groq']);
 });
@@ -453,6 +456,73 @@ test('engines: when every listed model has been retired, the service is asked wh
   } finally {
     ENGINES.groq.chat = saved;
   }
+});
+
+test('engines: a service that does not start answering in time is skipped, and the slow one goes last', async () => {
+  const f = fakeFetch((url, init) => (url.includes('generativelanguage')
+    ? new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new Error('aborted'))))
+    : { sse: oaiSSE('From Groq') }));
+  const saved = FIRST_WORDS_MS.vision;
+  FIRST_WORDS_MS.vision = 150;
+  try {
+    const ai = new AI({ store: memStore({ gemini: 'AQ.1', groq: 'gsk_1' }, { engines: { stt: 'auto', answers: 'gemini' } }), fetchImpl: f });
+    const t0 = Date.now();
+    const text = await ai.complete({ systemBlocks: [{ text: 's' }], user: 'what is on screen', images: [{ mediaType: 'image/jpeg', data: 'QUJD' }] });
+    assert.strictEqual(text, 'From Groq');
+    assert(Date.now() - t0 < 1500, 'did not wait long');
+    assert.deepStrictEqual(ai.order('vision'), ['groq', 'gemini'], 'the slow service goes last');
+    assert.deepStrictEqual(ai.order('chat'), ['gemini', 'groq'], 'only for the job where it was slow');
+  } finally {
+    FIRST_WORDS_MS.vision = saved;
+  }
+});
+
+test('engines: when the first service is slow to start, the next is asked too and the faster one answers', async () => {
+  let geminiAborted = false;
+  const f = fakeFetch((url, init) => {
+    if (url.includes('generativelanguage')) {
+      return new Promise((resolve, reject) => {
+        const t = setTimeout(() => resolve({ sse: gemSSE('From Gemini') }), 600);
+        init.signal.addEventListener('abort', () => { clearTimeout(t); geminiAborted = true; reject(new Error('aborted')); });
+      });
+    }
+    return { sse: oaiSSE('From ', 'Groq') };
+  });
+  const saved = HEDGE_MS.chat;
+  HEDGE_MS.chat = 60;
+  try {
+    const geminiFirst = { engines: { stt: 'auto', answers: 'gemini' } };
+    const ai = new AI({ store: memStore({ gemini: 'AQ.1', groq: 'gsk_1' }, geminiFirst), fetchImpl: f });
+    const t0 = Date.now();
+    assert.strictEqual(await ask(ai), 'From Groq');
+    assert(Date.now() - t0 < 500, 'did not wait for the slow one');
+    assert(geminiAborted, 'the slower request was cancelled');
+    assert.strictEqual(ai.last.chat.engine, 'groq');
+    assert.deepStrictEqual(ai.order('chat'), ['gemini', 'groq'], 'being beaten in a race is not a failure');
+
+    // a fast first service never brings in the second
+    HEDGE_MS.chat = 2000;
+    const g = fakeFetch((url) => (url.includes('generativelanguage') ? { sse: gemSSE('Quick Gemini') } : { sse: oaiSSE('Groq') }));
+    assert.strictEqual(await ask(new AI({ store: memStore({ gemini: 'AQ.1', groq: 'gsk_1' }, geminiFirst), fetchImpl: g })), 'Quick Gemini');
+    assert(g.calls.every((c) => c.url.includes('generativelanguage')));
+  } finally {
+    HEDGE_MS.chat = saved;
+  }
+});
+
+test('engines: stopping early (the app does this for small talk) closes the connection', async () => {
+  let aborted = false;
+  const f = fakeFetch((url, init) => {
+    init.signal.addEventListener('abort', () => { aborted = true; });
+    return { sse: oaiSSE('NO_', 'ANSWER', ' more text') };
+  });
+  const ai = new AI({ store: memStore({ groq: 'gsk_1' }), fetchImpl: f });
+  const ctrl = new AbortController();
+  for await (const piece of ai.chat({ systemBlocks: [{ text: 's' }], user: 'q', signal: ctrl.signal })) {
+    if (piece) { ctrl.abort(); break; }
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert(aborted, 'request cancelled');
 });
 
 /* ---------------- store ---------------- */
@@ -570,6 +640,33 @@ test('copilot: auto answers questions, stays silent on NO_ANSWER and small talk,
   assert.match(notes, /### \[\d\d:\d\d:\d\d\] Tell me about a project/);
   assert.match(notes, /Meeting: Is lunch at one\?/);
   assert(!/FS/.test(notes.split('## Transcript')[0].replace(/Sample_Spec/g, '')), 'no FS wording in notes headings');
+});
+
+test('copilot: questions asked while answers are still being written are all answered, in order', async () => {
+  const { store } = await makeStoreWithDocs();
+  store.saveSettings({ answerMode: 'auto' });
+  const stt = ['What is a pivot table?', 'Tell me about a project you led.', 'What is the maximum number of retry attempts?'];
+  const ai = {
+    last: {},
+    async transcribe() { return stt.shift(); },
+    async *chat(opts) {
+      await new Promise((r) => setTimeout(r, 60)); // a slow service
+      const q = opts.user.trim().split('\n').filter((l) => /\] Meeting: /.test(l)).pop();
+      yield 'Answer to ' + q.split('Meeting: ')[1];
+    },
+    async complete() { return ''; }
+  };
+  const copilot = new Copilot({ store, retrieval: new Retrieval(store), ai });
+  const starts = [];
+  const ends = [];
+  copilot.on('event', (e) => { if (e.type === 'answer-start') starts.push(e.question); if (e.type === 'answer-end') ends.push(e.text); });
+  copilot.startSession();
+  for (let i = 0; i < 3; i++) await copilot.handleUtterance({ pcm: new Int16Array(10), startedAt: Date.now() + i });
+  await new Promise((r) => setTimeout(r, 400));
+  assert.strictEqual(ends.length, 3, 'no question lost');
+  assert.deepStrictEqual(ends.slice().sort(), stt.length ? [] : [
+    'Answer to Tell me about a project you led.', 'Answer to What is a pivot table?', 'Answer to What is the maximum number of retry attempts?']);
+  assert.strictEqual(ends[2], 'Answer to What is the maximum number of retry attempts?', 'the waiting question is answered about itself, last');
 });
 
 test('copilot: live bar collects what was heard, send answers it, clear empties it', async () => {
